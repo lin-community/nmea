@@ -1,0 +1,769 @@
+//! Zero-allocation `@NoGC` NMEA 2000 (ISO 11783 / J1939) 29-bit CAN ID PGN extraction,
+//! Fast-Packet multi-frame segmentation & reassembly (up to 223 bytes / 32 frames),
+//! and standard marine GNSS/navigation PGN decoders bridged directly with `can.CanFrame`.
+
+@file:NoGC
+
+import can
+
+/// PGN 127250: Vessel Heading (8 bytes, single frame).
+pub const PGN_VESSEL_HEADING: U32 = 127250u32
+/// PGN 129025: Position, Rapid Update (8 bytes, single frame).
+pub const PGN_POSITION_RAPID: U32 = 129025u32
+/// PGN 129026: COG & SOG, Rapid Update (8 bytes, single frame).
+pub const PGN_COG_SOG_RAPID: U32 = 129026u32
+/// PGN 129029: GNSS Position Data (43+ bytes, Fast-Packet).
+pub const PGN_GNSS_POSITION: U32 = 129029u32
+/// PGN 130306: Wind Data (8 bytes, single frame).
+pub const PGN_WIND_DATA: U32 = 130306u32
+
+/// Maximum Fast-Packet payload length in bytes (`6 + 31 * 7 = 223`).
+pub const FAST_PACKET_MAX_BYTES: I64 = 223
+/// Maximum number of CAN frames in a single Fast-Packet transfer (`0..31`).
+pub const FAST_PACKET_MAX_FRAMES: I64 = 32
+/// Number of concurrent `(pgn, srcAddr)` reassembly slots in `FastPacketReassembler`.
+pub const FAST_PACKET_SLOTS: I64 = 4
+/// Default Fast-Packet reassembly inactivity timeout in milliseconds.
+pub const FAST_PACKET_DEFAULT_TIMEOUT_MS: U64 = 750u64
+
+/// Decoded ISO 11783 / J1939 / NMEA 2000 29-bit extended CAN identifier.
+pub struct N2kCanId {
+	/// 3-bit priority (`0` highest .. `7` lowest).
+	pub priority: U8 = 0u8
+	/// 1-bit reserved / extended data page bit.
+	pub reserved: U8 = 0u8
+	/// 1-bit data page (`DP`).
+	pub dataPage: U8 = 0u8
+	/// 8-bit PDU Format (`PF`). `< 240` is PDU1 (peer-to-peer), `>= 240` is PDU2 (broadcast).
+	pub pduFormat: U8 = 0u8
+	/// 8-bit PDU Specific (`PS`): destination address for PDU1, group extension for PDU2.
+	pub pduSpecific: U8 = 0u8
+	/// 8-bit Source Address (`SA`).
+	pub srcAddr: U8 = 0u8
+	/// Destination address (`pduSpecific` for PDU1, `0xFF` global broadcast for PDU2).
+	pub dstAddr: U8 = 0xFFu8
+	/// Extracted 18-bit Parameter Group Number (PGN).
+	pub pgn: U32 = 0u32
+}
+
+/// Reassembled NMEA 2000 Fast-Packet payload (zero heap allocation).
+pub struct FastPacketMessage {
+	pub id: N2kCanId = N2kCanId{}
+	pub len: I64 = 0
+	pub data: Array[U8, 223] = Array.Zero()
+}
+
+/// Active reassembly slot inside `FastPacketReassembler`.
+struct FastPacketSlot {
+	active: Bool = false
+	pgn: U32 = 0u32
+	srcAddr: U8 = 0u8
+	dstAddr: U8 = 0xFFu8
+	priority: U8 = 0u8
+	seqCounter: U8 = 0u8
+	nextFrameIdx: U8 = 0u8
+	totalLen: I64 = 0
+	receivedLen: I64 = 0
+	lastMs: U64 = 0u64
+	id: N2kCanId = N2kCanId{}
+	data: Array[U8, 223] = Array.Zero()
+}
+
+/// Zero-allocation multi-channel NMEA 2000 Fast-Packet reassembler with sequence,
+/// missing-frame, overflow, and timeout guards.
+pub struct FastPacketReassembler {
+	timeoutMs: U64
+	slots: Array[FastPacketSlot, 4]
+}
+
+/// Zero-allocation NMEA 2000 Fast-Packet segmenter emitting classic 8-byte extended `can.CanFrame`s.
+pub struct FastPacketSegmenter {
+	canId: U32
+	seqCounter: U8
+	frameIdx: U8
+	totalLen: I64
+	offset: I64
+	done: Bool
+	data: Array[U8, 223]
+}
+
+/// PGN 129025 — Position, Rapid Update.
+pub struct Pgn129025PositionRapid {
+	/// Latitude in `1e-7` degrees (`latE7 / 10` = microdegrees).
+	pub latE7: I32 = 0i32
+	/// Longitude in `1e-7` degrees (`lonE7 / 10` = microdegrees).
+	pub lonE7: I32 = 0i32
+}
+
+/// PGN 129026 — COG & SOG, Rapid Update.
+pub struct Pgn129026CogSog {
+	pub sid: U8 = 0u8
+	/// Reference (`0`=True, `1`=Magnetic, `3`=Unavailable).
+	pub cogRef: U8 = 0u8
+	/// Course over ground in `0.0001` radians (`0xFFFF` = unavailable).
+	pub cog1e4Rad: U16 = 0u16
+	/// Speed over ground in `0.01` m/s (`0xFFFF` = unavailable).
+	pub sogCmPerSec: U16 = 0u16
+}
+
+/// PGN 129029 — GNSS Position Data (43+ bytes, Fast-Packet).
+pub struct Pgn129029GnssPosition {
+	pub sid: U8 = 0u8
+	/// Days since 1970-01-01.
+	pub daysSince1970: U16 = 0u16
+	/// Seconds since midnight UTC in `0.0001` s units.
+	pub secondsSinceMidnight1e4: U32 = 0u32
+	/// Latitude in `1e-16` degrees.
+	pub latE16: I64 = 0
+	/// Longitude in `1e-16` degrees.
+	pub lonE16: I64 = 0
+	/// Altitude in `1e-6` meters (micrometers).
+	pub altitude1e6M: I64 = 0
+	pub gnssType: U8 = 0u8
+	pub method: U8 = 0u8
+	pub integrity: U8 = 0u8
+	pub numSats: U8 = 0u8
+	/// HDOP in `0.01` units.
+	pub hdop1e2: I16 = 0i16
+	/// PDOP in `0.01` units.
+	pub pdop1e2: I16 = 0i16
+	/// Geoidal separation in `0.01` m (centimeters).
+	pub geoidSepCm: I32 = 0i32
+	pub refStationCount: U8 = 0u8
+}
+
+/// PGN 127250 — Vessel Heading.
+pub struct Pgn127250VesselHeading {
+	pub sid: U8 = 0u8
+	/// Heading in `0.0001` radians.
+	pub heading1e4Rad: U16 = 0u16
+	/// Magnetic deviation in `0.0001` radians (signed).
+	pub deviation1e4Rad: I16 = 0i16
+	/// Magnetic variation in `0.0001` radians (signed).
+	pub variation1e4Rad: I16 = 0i16
+	/// Heading reference (`0`=True, `1`=Magnetic).
+	pub reference: U8 = 0u8
+}
+
+/// PGN 130306 — Wind Data.
+pub struct Pgn130306WindData {
+	pub sid: U8 = 0u8
+	/// Wind speed in `0.01` m/s.
+	pub windSpeedCmPerSec: U16 = 0u16
+	/// Wind angle in `0.0001` radians.
+	pub windAngle1e4Rad: U16 = 0u16
+	/// Wind reference (`0`=TrueGround, `1`=Magnetic, `2`=Apparent, `3`=TrueBoat, `4`=TrueWater).
+	pub reference: U8 = 0u8
+}
+
+/// Tagged union of standard decoded NMEA 2000 PGN messages.
+pub enum N2kPgnMessage {
+	PositionRapid(Pgn129025PositionRapid)
+	CogSog(Pgn129026CogSog)
+	GnssPosition(Pgn129029GnssPosition)
+	VesselHeading(Pgn127250VesselHeading)
+	WindData(Pgn130306WindData)
+}
+
+// --- Little-endian binary helpers ---
+
+@Inline
+fun ReadU16Le(b: Slice[U8], off: I64) -> U16 {
+	(b[off] as U16) | ((b[off + 1] as U16) << 8u16)
+}
+
+@Inline
+fun ReadI16Le(b: Slice[U8], off: I64) -> I16 {
+	ReadU16Le(b, off) as I16
+}
+
+@Inline
+fun ReadU32Le(b: Slice[U8], off: I64) -> U32 {
+	(b[off] as U32) | ((b[off + 1] as U32) << 8u32) | ((b[off + 2] as U32) << 16u32) | ((b[off + 3] as U32) << 24u32)
+}
+
+@Inline
+fun ReadI32Le(b: Slice[U8], off: I64) -> I32 {
+	ReadU32Le(b, off) as I32
+}
+
+@Inline
+fun ReadI64Le(b: Slice[U8], off: I64) -> I64 {
+	let lo = ReadU32Le(b, off) as U64
+	let hi = ReadU32Le(b, off + 4) as U64
+	(lo | (hi << 32u64)) as I64
+}
+
+@Inline
+fun WriteU16Le(var dst: Array[U8, 64], off: I64, v: U16) {
+	dst[off] = (v & 0xFFu16) as U8
+	dst[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
+}
+
+@Inline
+fun WriteU32Le(var dst: Array[U8, 64], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+@Inline
+fun WriteU16Le223(var dst: Array[U8, 223], off: I64, v: U16) {
+	dst[off] = (v & 0xFFu16) as U8
+	dst[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
+}
+
+@Inline
+fun WriteU32Le223(var dst: Array[U8, 223], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+@Inline
+fun WriteI64Le223(var dst: Array[U8, 223], off: I64, v: I64) {
+	let u = v as U64
+	WriteU32Le223(var dst, off, (u & 0xFFFFFFFFu64) as U32)
+	WriteU32Le223(var dst, off + 4, ((u >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+// --- 29-bit CAN ID PGN extraction & construction ---
+
+/// Extracts Priority, Reserved, DP, PF, PS, Source Address, Destination Address,
+/// and 18-bit PGN from a 29-bit extended CAN identifier.
+pub fun ParseN2kId(canId: U32) -> N2kCanId ! NmeaError {
+	if canId > can.CAN_EXT_ID_MAX {
+		return .Err(MakeNmeaError(.InvalidCanFrame, "CAN ID exceeds 29-bit extended identifier range"))
+	}
+	let priority = ((canId >> 26u32) & 0x07u32) as U8
+	let reserved = ((canId >> 25u32) & 0x01u32) as U8
+	let dp = ((canId >> 24u32) & 0x01u32) as U8
+	let pf = ((canId >> 16u32) & 0xFFu32) as U8
+	let ps = ((canId >> 8u32) & 0xFFu32) as U8
+	let sa = (canId & 0xFFu32) as U8
+	var pgn = ((reserved as U32) << 17u32) | ((dp as U32) << 16u32) | ((pf as U32) << 8u32)
+	var dst = 0xFFu8
+	if pf < 240u8 {
+		dst = ps
+	} else {
+		pgn = pgn | (ps as U32)
+	}
+	.Ok(N2kCanId{
+		priority: priority
+		reserved: reserved
+		dataPage: dp
+		pduFormat: pf
+		pduSpecific: ps
+		srcAddr: sa
+		dstAddr: dst
+		pgn: pgn
+	})
+}
+
+/// Builds a 29-bit extended CAN identifier from priority (`0..7`), 18-bit PGN, source address,
+/// and destination address (used for PDU1 PGNs with `PF < 240`; ignored for PDU2).
+pub fun BuildN2kId(priority: U8, pgn: U32, srcAddr: U8, dstAddr: U8) -> U32 ! NmeaError {
+	if priority > 7u8 {
+		return .Err(MakeNmeaError(.OutOfRange, "NMEA 2000 priority must be 0..7"))
+	}
+	if pgn > 0x3FFFFu32 {
+		return .Err(MakeNmeaError(.InvalidPgn, "PGN exceeds 18-bit ISO 11783 range"))
+	}
+	let pf = ((pgn >> 8u32) & 0xFFu32) as U8
+	let ps = (pgn & 0xFFu32) as U8
+	if pf < 240u8 && ps != 0u8 {
+		return .Err(MakeNmeaError(.InvalidPgn, "PDU1 PGN (PF < 240) must have low byte 0"))
+	}
+	let wirePs = if pf < 240u8 { dstAddr } else { ps }
+	let dpAndRes = (pgn >> 16u32) & 0x03u32
+	let id = ((priority as U32) << 26u32) | (dpAndRes << 24u32) | ((pf as U32) << 16u32) |
+		((wirePs as U32) << 8u32) | (srcAddr as U32)
+	.Ok(id)
+}
+
+/// Extracts `N2kCanId` from a `can.CanFrame`, rejecting non-extended 11-bit frames.
+pub fun N2kIdFromFrame(frame: can.CanFrame) -> N2kCanId ! NmeaError {
+	if !frame.extended {
+		return .Err(MakeNmeaError(.InvalidCanFrame, "NMEA 2000 requires 29-bit extended CAN frames"))
+	}
+	ParseN2kId(frame.id)
+}
+
+// --- Fast-Packet Segmentation & Reassembly ---
+
+def FastPacketSegmenter {
+	/// Creates a Fast-Packet segmenter for `payload` (`1..223` bytes).
+	pub fun New(
+		priority: U8,
+		pgn: U32,
+		srcAddr: U8,
+		dstAddr: U8,
+		seqCounter: U8,
+		payload: Slice[U8],
+	) -> FastPacketSegmenter ! NmeaError {
+		let n = payload.Len()
+		if n <= 0 || n > FAST_PACKET_MAX_BYTES {
+			return .Err(MakeNmeaError(.OutOfRange, "Fast-Packet payload length must be 1..223 bytes"))
+		}
+		if seqCounter > 7u8 {
+			return .Err(MakeNmeaError(.OutOfRange, "Fast-Packet sequence counter must be 0..7"))
+		}
+		let canId = match BuildN2kId(priority, pgn, srcAddr, dstAddr) {
+			.Ok(id) => id
+			.Err(e) => return .Err(e)
+		}
+		var buf: Array[U8, 223] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = payload[i]
+			i += 1
+		}
+		.Ok(FastPacketSegmenter{
+			canId: canId
+			seqCounter: seqCounter
+			frameIdx: 0u8
+			totalLen: n
+			offset: 0
+			done: false
+			data: buf
+		})
+	}
+
+	/// Emits the next classic 8-byte extended `can.CanFrame` in the Fast-Packet sequence,
+	/// padding unused trailing bytes of the final frame with `0xFF`.
+	pub fun NextFrame(var self) -> Option[can.CanFrame] {
+		if self.done {
+			return .None
+		}
+		var frameData: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < 8 {
+			frameData[i] = 0xFFu8
+			i += 1
+		}
+		let header = ((self.seqCounter & 0x07u8) << 5u8) | (self.frameIdx & 0x1Fu8)
+		frameData[0] = header
+		if self.frameIdx == 0u8 {
+			frameData[1] = self.totalLen as U8
+			var k: I64 = 0
+			for k < 6 && self.offset < self.totalLen {
+				frameData[2 + k] = self.data[self.offset]
+				self.offset += 1
+				k += 1
+			}
+		} else {
+			var k: I64 = 0
+			for k < 7 && self.offset < self.totalLen {
+				frameData[1 + k] = self.data[self.offset]
+				self.offset += 1
+				k += 1
+			}
+		}
+		self.frameIdx += 1u8
+		if self.offset >= self.totalLen {
+			self.done = true
+		}
+		.Some(can.CanFrame{
+			id: self.canId
+			extended: true
+			fd: false
+			len: 8u8
+			data: frameData
+		})
+	}
+}
+
+def FastPacketReassembler {
+	/// Creates a reassembler with the specified per-transfer inactivity timeout in ms.
+	pub fun New(timeoutMs: U64) -> FastPacketReassembler {
+		FastPacketReassembler{
+			timeoutMs: timeoutMs
+			slots: [FastPacketSlot{}, FastPacketSlot{}, FastPacketSlot{}, FastPacketSlot{}]
+		}
+	}
+
+	/// Creates a reassembler with the default 750 ms timeout.
+	pub fun Default() -> FastPacketReassembler {
+		FastPacketReassembler.New(FAST_PACKET_DEFAULT_TIMEOUT_MS)
+	}
+
+	/// Clears all active reassembly slots.
+	pub fun Reset(var self) {
+		var i: I64 = 0
+		for i < FAST_PACKET_SLOTS {
+			self.slots[i].active = false
+			i += 1
+		}
+	}
+
+	/// Evicts any stale in-progress transfers older than `timeoutMs` relative to `nowMs`.
+	/// Returns the number of expired transfers dropped.
+	pub fun ExpireStale(var self, nowMs: U64) -> I64 {
+		var expired: I64 = 0
+		var i: I64 = 0
+		for i < FAST_PACKET_SLOTS {
+			if self.slots[i].active && nowMs >= self.slots[i].lastMs &&
+					nowMs - self.slots[i].lastMs > self.timeoutMs {
+				self.slots[i].active = false
+				expired += 1
+			}
+			i += 1
+		}
+		expired
+	}
+
+	/// Feeds an incoming 29-bit `can.CanFrame` into the Fast-Packet reassembler.
+	/// Returns `.Ok(.Some(msg))` when the full payload is reassembled, `.Ok(.None)` while
+	/// awaiting additional frames, or `.Err(...)` on sequence/missing-frame/overflow/timeout faults.
+	pub fun PushFrame(var self, frame: can.CanFrame, nowMs: U64) -> Option[FastPacketMessage] ! NmeaError {
+		if !frame.extended || frame.fd || frame.len < 2u8 || frame.len > 8u8 {
+			return .Err(MakeNmeaError(.InvalidCanFrame, "Fast-Packet requires classic 29-bit CAN frame (len 2..8)"))
+		}
+		let n2kId = match ParseN2kId(frame.id) {
+			.Ok(id) => id
+			.Err(e) => return .Err(e)
+		}
+		let hdr = frame.data[0]
+		let seq = (hdr >> 5u8) & 0x07u8
+		let frameIdx = hdr & 0x1Fu8
+
+		// Locate matching slot for (pgn, srcAddr)
+		var matchIdx: I64 = -1
+		var freeIdx: I64 = -1
+		var i: I64 = 0
+		for i < FAST_PACKET_SLOTS {
+			if self.slots[i].active {
+				if self.slots[i].pgn == n2kId.pgn && self.slots[i].srcAddr == n2kId.srcAddr {
+					matchIdx = i
+				} else if nowMs >= self.slots[i].lastMs && nowMs - self.slots[i].lastMs > self.timeoutMs {
+					self.slots[i].active = false
+					if freeIdx < 0 {
+						freeIdx = i
+					}
+				}
+			} else if freeIdx < 0 {
+				freeIdx = i
+			}
+			i += 1
+		}
+
+		if frameIdx == 0u8 {
+			let totalLen = frame.data[1] as I64
+			if totalLen <= 0 || totalLen > FAST_PACKET_MAX_BYTES {
+				if matchIdx >= 0 {
+					self.slots[matchIdx].active = false
+				}
+				return .Err(MakeNmeaError(.ReassemblyOverflow, "Fast-Packet total length must be 1..223 bytes"))
+			}
+			let avail = frame.len as I64 - 2
+			let take = if totalLen < 6 { totalLen } else { 6 }
+			if avail < take {
+				return .Err(MakeNmeaError(.InvalidCanFrame, "Fast-Packet frame 0 shorter than declared payload"))
+			}
+			let targetIdx = if matchIdx >= 0 { matchIdx } else { freeIdx }
+			if targetIdx < 0 {
+				return .Err(MakeNmeaError(.NoFreeSlot, "all Fast-Packet reassembly slots are busy"))
+			}
+			var k: I64 = 0
+			for k < take {
+				self.slots[targetIdx].data[k] = frame.data[2 + k]
+				k += 1
+			}
+			if take >= totalLen {
+				self.slots[targetIdx].active = false
+				var outData: Array[U8, 223] = Array.Zero()
+				var m: I64 = 0
+				for m < totalLen {
+					outData[m] = self.slots[targetIdx].data[m]
+					m += 1
+				}
+				return .Ok(.Some(FastPacketMessage{ id: n2kId; len: totalLen; data: outData }))
+			}
+			self.slots[targetIdx].active = true
+			self.slots[targetIdx].pgn = n2kId.pgn
+			self.slots[targetIdx].srcAddr = n2kId.srcAddr
+			self.slots[targetIdx].dstAddr = n2kId.dstAddr
+			self.slots[targetIdx].priority = n2kId.priority
+			self.slots[targetIdx].seqCounter = seq
+			self.slots[targetIdx].nextFrameIdx = 1u8
+			self.slots[targetIdx].totalLen = totalLen
+			self.slots[targetIdx].receivedLen = take
+			self.slots[targetIdx].lastMs = nowMs
+			self.slots[targetIdx].id = n2kId
+			return .Ok(.None)
+		}
+
+		// Continuation frame (frameIdx 1..31)
+		if matchIdx < 0 {
+			return .Err(MakeNmeaError(.MissingFrame, "Fast-Packet continuation frame received without active frame 0"))
+		}
+		if nowMs >= self.slots[matchIdx].lastMs && nowMs - self.slots[matchIdx].lastMs > self.timeoutMs {
+			self.slots[matchIdx].active = false
+			return .Err(MakeNmeaError(.ReassemblyTimeout, "Fast-Packet transfer timed out before completion"))
+		}
+		if seq != self.slots[matchIdx].seqCounter {
+			self.slots[matchIdx].active = false
+			return .Err(MakeNmeaError(.SequenceMismatch, "Fast-Packet sequence counter mismatch"))
+		}
+		if frameIdx != self.slots[matchIdx].nextFrameIdx {
+			self.slots[matchIdx].active = false
+			return .Err(MakeNmeaError(.MissingFrame, "Fast-Packet frame index out of order or missing frame"))
+		}
+		let rem = self.slots[matchIdx].totalLen - self.slots[matchIdx].receivedLen
+		let take = if rem < 7 { rem } else { 7 }
+		let avail = frame.len as I64 - 1
+		if avail < take {
+			self.slots[matchIdx].active = false
+			return .Err(MakeNmeaError(.InvalidCanFrame, "Fast-Packet continuation frame truncated"))
+		}
+		let baseOff = self.slots[matchIdx].receivedLen
+		var k: I64 = 0
+		for k < take {
+			self.slots[matchIdx].data[baseOff + k] = frame.data[1 + k]
+			k += 1
+		}
+		self.slots[matchIdx].receivedLen = baseOff + take
+		self.slots[matchIdx].nextFrameIdx = frameIdx + 1u8
+		self.slots[matchIdx].lastMs = nowMs
+
+		if self.slots[matchIdx].receivedLen >= self.slots[matchIdx].totalLen {
+			let msgLen = self.slots[matchIdx].totalLen
+			let msgId = self.slots[matchIdx].id
+			var outData: Array[U8, 223] = Array.Zero()
+			var m: I64 = 0
+			for m < msgLen {
+				outData[m] = self.slots[matchIdx].data[m]
+				m += 1
+			}
+			self.slots[matchIdx].active = false
+			return .Ok(.Some(FastPacketMessage{ id: msgId; len: msgLen; data: outData }))
+		}
+		.Ok(.None)
+	}
+}
+
+// --- Standard NMEA 2000 PGN Decoders & Encoders ---
+
+/// Decodes PGN 129025 (Position, Rapid Update) from an 8-byte payload.
+pub fun DecodePgn129025(payload: Slice[U8]) -> Pgn129025PositionRapid ! NmeaError {
+	if payload.Len() < 8 {
+		return .Err(MakeNmeaError(.InvalidFormat, "PGN 129025 requires 8 bytes"))
+	}
+	.Ok(Pgn129025PositionRapid{ latE7: ReadI32Le(payload, 0); lonE7: ReadI32Le(payload, 4) })
+}
+
+/// Encodes PGN 129025 into a 29-bit `can.CanFrame`.
+pub fun EncodePgn129025Frame(priority: U8, srcAddr: U8, msg: Pgn129025PositionRapid) -> can.CanFrame ! NmeaError {
+	let id = match BuildN2kId(priority, PGN_POSITION_RAPID, srcAddr, 0xFFu8) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	var data: Array[U8, 64] = Array.Zero()
+	WriteU32Le(var data, 0, msg.latE7 as U32)
+	WriteU32Le(var data, 4, msg.lonE7 as U32)
+	.Ok(can.CanFrame{
+		id: id
+		extended: true
+		fd: false
+		len: 8u8
+		data: data
+	})
+}
+
+/// Decodes PGN 129026 (COG & SOG, Rapid Update) from an 8-byte payload.
+pub fun DecodePgn129026(payload: Slice[U8]) -> Pgn129026CogSog ! NmeaError {
+	if payload.Len() < 8 {
+		return .Err(MakeNmeaError(.InvalidFormat, "PGN 129026 requires 8 bytes"))
+	}
+	.Ok(Pgn129026CogSog{
+		sid: payload[0]
+		cogRef: payload[1] & 0x03u8
+		cog1e4Rad: ReadU16Le(payload, 2)
+		sogCmPerSec: ReadU16Le(payload, 4)
+	})
+}
+
+/// Encodes PGN 129026 into a 29-bit `can.CanFrame`.
+pub fun EncodePgn129026Frame(priority: U8, srcAddr: U8, msg: Pgn129026CogSog) -> can.CanFrame ! NmeaError {
+	let id = match BuildN2kId(priority, PGN_COG_SOG_RAPID, srcAddr, 0xFFu8) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	var data: Array[U8, 64] = Array.Zero()
+	data[0] = msg.sid
+	data[1] = 0xFCu8 | (msg.cogRef & 0x03u8)
+	WriteU16Le(var data, 2, msg.cog1e4Rad)
+	WriteU16Le(var data, 4, msg.sogCmPerSec)
+	data[6] = 0xFFu8
+	data[7] = 0xFFu8
+	.Ok(can.CanFrame{
+		id: id
+		extended: true
+		fd: false
+		len: 8u8
+		data: data
+	})
+}
+
+/// Decodes PGN 129029 (GNSS Position Data) from a reassembled Fast-Packet payload (`>= 43` bytes).
+pub fun DecodePgn129029(payload: Slice[U8]) -> Pgn129029GnssPosition ! NmeaError {
+	if payload.Len() < 43 {
+		return .Err(MakeNmeaError(.InvalidFormat, "PGN 129029 requires at least 43 bytes"))
+	}
+	.Ok(Pgn129029GnssPosition{
+		sid: payload[0]
+		daysSince1970: ReadU16Le(payload, 1)
+		secondsSinceMidnight1e4: ReadU32Le(payload, 3)
+		latE16: ReadI64Le(payload, 7)
+		lonE16: ReadI64Le(payload, 15)
+		altitude1e6M: ReadI64Le(payload, 23)
+		gnssType: payload[31] & 0x0Fu8
+		method: (payload[31] >> 4u8) & 0x0Fu8
+		integrity: payload[32] & 0x03u8
+		numSats: payload[33]
+		hdop1e2: ReadI16Le(payload, 34)
+		pdop1e2: ReadI16Le(payload, 36)
+		geoidSepCm: ReadI32Le(payload, 38)
+		refStationCount: payload[42]
+	})
+}
+
+/// Encodes PGN 129029 into a 43-byte payload buffer (ready for `FastPacketSegmenter`).
+pub fun EncodePgn129029Payload(msg: Pgn129029GnssPosition, var dst: Array[U8, 223]) -> I64 {
+	dst[0] = msg.sid
+	WriteU16Le223(var dst, 1, msg.daysSince1970)
+	WriteU32Le223(var dst, 3, msg.secondsSinceMidnight1e4)
+	WriteI64Le223(var dst, 7, msg.latE16)
+	WriteI64Le223(var dst, 15, msg.lonE16)
+	WriteI64Le223(var dst, 23, msg.altitude1e6M)
+	dst[31] = (msg.gnssType & 0x0Fu8) | ((msg.method & 0x0Fu8) << 4u8)
+	dst[32] = 0xFCu8 | (msg.integrity & 0x03u8)
+	dst[33] = msg.numSats
+	WriteU16Le223(var dst, 34, msg.hdop1e2 as U16)
+	WriteU16Le223(var dst, 36, msg.pdop1e2 as U16)
+	WriteU32Le223(var dst, 38, msg.geoidSepCm as U32)
+	dst[42] = msg.refStationCount
+	43
+}
+
+/// Decodes PGN 127250 (Vessel Heading) from an 8-byte payload.
+pub fun DecodePgn127250(payload: Slice[U8]) -> Pgn127250VesselHeading ! NmeaError {
+	if payload.Len() < 8 {
+		return .Err(MakeNmeaError(.InvalidFormat, "PGN 127250 requires 8 bytes"))
+	}
+	.Ok(Pgn127250VesselHeading{
+		sid: payload[0]
+		heading1e4Rad: ReadU16Le(payload, 1)
+		deviation1e4Rad: ReadI16Le(payload, 3)
+		variation1e4Rad: ReadI16Le(payload, 5)
+		reference: payload[7] & 0x03u8
+	})
+}
+
+/// Encodes PGN 127250 into a 29-bit `can.CanFrame`.
+pub fun EncodePgn127250Frame(priority: U8, srcAddr: U8, msg: Pgn127250VesselHeading) -> can.CanFrame ! NmeaError {
+	let id = match BuildN2kId(priority, PGN_VESSEL_HEADING, srcAddr, 0xFFu8) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	var data: Array[U8, 64] = Array.Zero()
+	data[0] = msg.sid
+	WriteU16Le(var data, 1, msg.heading1e4Rad)
+	WriteU16Le(var data, 3, msg.deviation1e4Rad as U16)
+	WriteU16Le(var data, 5, msg.variation1e4Rad as U16)
+	data[7] = 0xFCu8 | (msg.reference & 0x03u8)
+	.Ok(can.CanFrame{
+		id: id
+		extended: true
+		fd: false
+		len: 8u8
+		data: data
+	})
+}
+
+/// Decodes PGN 130306 (Wind Data) from an 8-byte payload.
+pub fun DecodePgn130306(payload: Slice[U8]) -> Pgn130306WindData ! NmeaError {
+	if payload.Len() < 8 {
+		return .Err(MakeNmeaError(.InvalidFormat, "PGN 130306 requires 8 bytes"))
+	}
+	.Ok(Pgn130306WindData{
+		sid: payload[0]
+		windSpeedCmPerSec: ReadU16Le(payload, 1)
+		windAngle1e4Rad: ReadU16Le(payload, 3)
+		reference: payload[5] & 0x07u8
+	})
+}
+
+/// Encodes PGN 130306 into a 29-bit `can.CanFrame`.
+pub fun EncodePgn130306Frame(priority: U8, srcAddr: U8, msg: Pgn130306WindData) -> can.CanFrame ! NmeaError {
+	let id = match BuildN2kId(priority, PGN_WIND_DATA, srcAddr, 0xFFu8) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	var data: Array[U8, 64] = Array.Zero()
+	data[0] = msg.sid
+	WriteU16Le(var data, 1, msg.windSpeedCmPerSec)
+	WriteU16Le(var data, 3, msg.windAngle1e4Rad)
+	data[5] = 0xF8u8 | (msg.reference & 0x07u8)
+	data[6] = 0xFFu8
+	data[7] = 0xFFu8
+	.Ok(can.CanFrame{
+		id: id
+		extended: true
+		fd: false
+		len: 8u8
+		data: data
+	})
+}
+
+/// Dispatches a single-frame NMEA 2000 `can.CanFrame` into a typed `N2kPgnMessage`.
+pub fun DecodeN2kSingleFrame(frame: can.CanFrame) -> N2kPgnMessage ! NmeaError {
+	let n2k = match N2kIdFromFrame(frame) {
+		.Ok(id) => id
+		.Err(e) => return .Err(e)
+	}
+	let payload = frame.data.AsSlice()[0..frame.len as I64]
+	DecodeN2kPayload(n2k.pgn, payload)
+}
+
+/// Dispatches a reassembled `FastPacketMessage` into a typed `N2kPgnMessage`.
+pub fun DecodeN2kFastPacket(msg: FastPacketMessage) -> N2kPgnMessage ! NmeaError {
+	DecodeN2kPayload(msg.id.pgn, msg.data.AsSlice()[0..msg.len])
+}
+
+/// Dispatches a `(pgn, payload)` pair into a typed `N2kPgnMessage`.
+pub fun DecodeN2kPayload(pgn: U32, payload: Slice[U8]) -> N2kPgnMessage ! NmeaError {
+	if pgn == PGN_POSITION_RAPID {
+		return match DecodePgn129025(payload) {
+			.Ok(v) => .Ok(.PositionRapid(v))
+			.Err(e) => .Err(e)
+		}
+	}
+	if pgn == PGN_COG_SOG_RAPID {
+		return match DecodePgn129026(payload) {
+			.Ok(v) => .Ok(.CogSog(v))
+			.Err(e) => .Err(e)
+		}
+	}
+	if pgn == PGN_GNSS_POSITION {
+		return match DecodePgn129029(payload) {
+			.Ok(v) => .Ok(.GnssPosition(v))
+			.Err(e) => .Err(e)
+		}
+	}
+	if pgn == PGN_VESSEL_HEADING {
+		return match DecodePgn127250(payload) {
+			.Ok(v) => .Ok(.VesselHeading(v))
+			.Err(e) => .Err(e)
+		}
+	}
+	if pgn == PGN_WIND_DATA {
+		return match DecodePgn130306(payload) {
+			.Ok(v) => .Ok(.WindData(v))
+			.Err(e) => .Err(e)
+		}
+	}
+	.Err(MakeNmeaError(.InvalidPgn, "unsupported NMEA 2000 PGN"))
+}

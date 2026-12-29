@@ -1,0 +1,202 @@
+//! Performance & zero-allocation benchmarks for `nmea`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import can
+import std.testing
+
+struct FastPacketBenchState {
+	reasm: FastPacketReassembler
+	frames7: Array[can.CanFrame, 7]
+	frames32: Array[can.CanFrame, 32]
+}
+
+@Bench
+fun BenchNmea0183ParseGga(b: ^testing.Bench) {
+	let line = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n"
+	b.SetBytes(line.Len())
+	b.Iter { =>
+		let lat = match ParseGga(line) {
+			.Ok(g) => g.latMicroDeg + g.lonMicroDeg
+			.Err(_) => 0
+		}
+		b.Keep(lat)
+	}
+}
+
+@Bench
+fun BenchNmea0183ParseRmc(b: ^testing.Bench) {
+	let line = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n"
+	b.SetBytes(line.Len())
+	b.Iter { =>
+		let v = match ParseRmc(line) {
+			.Ok(r) => r.latMicroDeg + r.speedMilliKnots
+			.Err(_) => 0
+		}
+		b.Keep(v)
+	}
+}
+
+@Bench
+fun BenchNmea2000FastPacketReassemble43B(b: ^testing.Bench) {
+	let gnss = Pgn129029GnssPosition{
+		sid: 1u8
+		daysSince1970: 19800u16
+		secondsSinceMidnight1e4: 453190000u32
+		latE16: 481173000000000000
+		lonE16: 115166670000000000
+		altitude1e6M: 545400000
+		gnssType: 3u8
+		method: 1u8
+		integrity: 2u8
+		numSats: 12u8
+		hdop1e2: 90i16
+		pdop1e2: 150i16
+		geoidSepCm: 4690i32
+		refStationCount: 0u8
+	}
+	var payload: Array[U8, 223] = Array.Zero()
+	let pLen = EncodePgn129029Payload(gnss, var payload)
+	var seg = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x15u8, 0xFFu8, 1u8, payload.AsSlice()[0..pLen]) {
+		.Ok(s) => s
+		.Err(_) => panic "segment 43B failed"
+	}
+	var f7: Array[can.CanFrame, 7] = [
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+		can.CanFrame{
+			id: 0u32
+			extended: true
+			fd: false
+			len: 8u8
+			data: Array.Zero()
+		},
+	]
+	var i: I64 = 0
+	for i < 7 {
+		match seg.NextFrame() {
+			.Some(fr) => f7[i] = fr
+			.None => panic "short segment"
+		}
+		i += 1
+	}
+	let st = box FastPacketBenchState{
+		reasm: FastPacketReassembler.Default()
+		frames7: f7
+		frames32: [
+			f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0],
+			f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0],
+			f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0], f7[0],
+		]
+	}
+	b.SetBytes(43)
+	b.Iter { =>
+		var acc: I64 = 0
+		var k: I64 = 0
+		for k < 7 {
+			match (*st).reasm.PushFrame((*st).frames7[k], 100u64) {
+				.Ok(.Some(msg)) => {
+					match DecodePgn129029(msg.data.AsSlice()[0..msg.len]) {
+						.Ok(d) => acc += d.latE16
+						.Err(_) => {}
+					}
+				}
+				_ => {}
+			}
+			k += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchNmea2000FastPacketReassemble223B(b: ^testing.Bench) {
+	var payload: Array[U8, 223] = Array.Zero()
+	var p: I64 = 0
+	for p < 223 {
+		payload[p] = (p & 0xFF) as U8
+		p += 1
+	}
+	var seg = match FastPacketSegmenter.New(6u8, 126996u32, 0x33u8, 0xFFu8, 2u8, payload.AsSlice()[0..223]) {
+		.Ok(s) => s
+		.Err(_) => panic "segment 223B failed"
+	}
+	let empty = can.CanFrame{
+		id: 0u32
+		extended: true
+		fd: false
+		len: 8u8
+		data: Array.Zero()
+	}
+	var f32: Array[can.CanFrame, 32] = [
+		empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+		empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+		empty, empty, empty, empty, empty, empty,
+	]
+	var i: I64 = 0
+	for i < 32 {
+		match seg.NextFrame() {
+			.Some(fr) => f32[i] = fr
+			.None => panic "short 32-frame segment"
+		}
+		i += 1
+	}
+	let st = box FastPacketBenchState{
+		reasm: FastPacketReassembler.Default()
+		frames7: [empty, empty, empty, empty, empty, empty, empty]
+		frames32: f32
+	}
+	b.SetBytes(223)
+	b.Iter { =>
+		var acc: I64 = 0
+		var k: I64 = 0
+		for k < 32 {
+			match (*st).reasm.PushFrame((*st).frames32[k], 100u64) {
+				.Ok(.Some(msg)) => acc += msg.len + msg.data[222] as I64
+				_ => {}
+			}
+			k += 1
+		}
+		b.Keep(acc)
+	}
+}

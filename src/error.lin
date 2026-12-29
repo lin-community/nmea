@@ -1,0 +1,122 @@
+//! Structured zero-allocation error types for `nmea`.
+
+@file:NoGC
+
+/// Error categories returned by NMEA 0183 and NMEA 2000 operations.
+pub enum NmeaErrorKind {
+	InvalidStart
+	InvalidChecksum
+	SentenceTooLong
+	InvalidFormat
+	InvalidField
+	OutOfRange
+	BufferTooSmall
+	UnsupportedSentence
+	InvalidCanFrame
+	InvalidPgn
+	SequenceMismatch
+	MissingFrame
+	ReassemblyOverflow
+	ReassemblyTimeout
+	NoFreeSlot
+}
+
+def NmeaErrorKind: Eq {
+	pub fun Eq(self, other: NmeaErrorKind) -> Bool {
+		match self {
+			.InvalidStart => match other {
+				.InvalidStart => true
+				_ => false
+			}
+			.InvalidChecksum => match other {
+				.InvalidChecksum => true
+				_ => false
+			}
+			.SentenceTooLong => match other {
+				.SentenceTooLong => true
+				_ => false
+			}
+			.InvalidFormat => match other {
+				.InvalidFormat => true
+				_ => false
+			}
+			.InvalidField => match other {
+				.InvalidField => true
+				_ => false
+			}
+			.OutOfRange => match other {
+				.OutOfRange => true
+				_ => false
+			}
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.UnsupportedSentence => match other {
+				.UnsupportedSentence => true
+				_ => false
+			}
+			.InvalidCanFrame => match other {
+				.InvalidCanFrame => true
+				_ => false
+			}
+			.InvalidPgn => match other {
+				.InvalidPgn => true
+				_ => false
+			}
+			.SequenceMismatch => match other {
+				.SequenceMismatch => true
+				_ => false
+			}
+			.MissingFrame => match other {
+				.MissingFrame => true
+				_ => false
+			}
+			.ReassemblyOverflow => match other {
+				.ReassemblyOverflow => true
+				_ => false
+			}
+			.ReassemblyTimeout => match other {
+				.ReassemblyTimeout => true
+				_ => false
+			}
+			.NoFreeSlot => match other {
+				.NoFreeSlot => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns a stable string identifier for this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidStart => "InvalidStart"
+			.InvalidChecksum => "InvalidChecksum"
+			.SentenceTooLong => "SentenceTooLong"
+			.InvalidFormat => "InvalidFormat"
+			.InvalidField => "InvalidField"
+			.OutOfRange => "OutOfRange"
+			.BufferTooSmall => "BufferTooSmall"
+			.UnsupportedSentence => "UnsupportedSentence"
+			.InvalidCanFrame => "InvalidCanFrame"
+			.InvalidPgn => "InvalidPgn"
+			.SequenceMismatch => "SequenceMismatch"
+			.MissingFrame => "MissingFrame"
+			.ReassemblyOverflow => "ReassemblyOverflow"
+			.ReassemblyTimeout => "ReassemblyTimeout"
+			.NoFreeSlot => "NoFreeSlot"
+		}
+	}
+}
+
+/// Structured error containing category and static detail message.
+pub struct NmeaError {
+	pub kind: NmeaErrorKind
+	pub message: String = ""
+}
+
+/// Constructs an `NmeaError` with zero heap allocation.
+@Inline
+pub fun MakeNmeaError(kind: NmeaErrorKind, message: String) -> NmeaError {
+	NmeaError{ kind: kind; message: message }
+}
