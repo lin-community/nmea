@@ -383,7 +383,10 @@ pub fun ComputeXorChecksum(body: Slice[U8]) -> U8 {
 	acc
 }
 
+const POW10: Array[I64, 7] = [1, 10, 100, 1000, 10000, 100000, 1000000]
+
 /// Classifies a 2-byte ASCII talker identifier into `TalkerId`.
+@Inline
 pub fun ParseTalkerId(b0: U8, b1: U8) -> TalkerId {
 	if b0 == b'G' && b1 == b'P' {
 		return .Gp
@@ -407,6 +410,7 @@ pub fun ParseTalkerId(b0: U8, b1: U8) -> TalkerId {
 }
 
 /// Classifies a 3-byte ASCII sentence formatter identifier into `SentenceKind`.
+@Inline
 pub fun ParseSentenceKind(b0: U8, b1: U8, b2: U8) -> SentenceKind {
 	if b0 == b'G' && b1 == b'G' && b2 == b'A' {
 		return .Gga
@@ -622,28 +626,145 @@ def Nmea0183Parser {
 	}
 }
 
-fun SplitFields(raw: RawSentence) -> FieldSpan ! NmeaError {
-	var sp = FieldSpan{ starts: Array.Zero(); ends: Array.Zero(); count: 0 }
-	// Fields begin at index 1 (header `TTSSS` is field 0) through `bodyEnd`.
-	var pos: I64 = 1
+struct SplitMeta {
+	talker: TalkerId
+	count: I64
+}
+
+/// Single-pass framing, checksum, and comma-span splitter directly on `line` without copying into `RawSentence`.
+@Inline
+fun ValidateAndSplitLine(
+	line: Slice[U8],
+	maxLen: I64,
+	expectedKind: SentenceKind,
+	var starts: Array[I64, 24],
+	var ends: Array[I64, 24],
+) -> SplitMeta ! NmeaError {
+	let origLen = line.Len()
+	if origLen == 0 {
+		return .Err(MakeNmeaError(.InvalidStart, "empty NMEA 0183 sentence"))
+	}
+	if origLen > maxLen {
+		return .Err(MakeNmeaError(.SentenceTooLong, "NMEA 0183 sentence exceeds max length cap"))
+	}
+	var end = origLen
+	if end > 0 && line[end - 1] == b'\n' {
+		end -= 1
+	}
+	if end > 0 && line[end - 1] == b'\r' {
+		end -= 1
+	}
+	if end < 9 {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence shorter than minimum header and checksum"))
+	}
+	let startCh = line[0]
+	if startCh != b'$' && startCh != b'!' {
+		return .Err(MakeNmeaError(.InvalidStart, "NMEA 0183 sentence must start with '$' or '!'"))
+	}
+	let starIdx = end - 3
+	if line[starIdx] != b'*' {
+		return .Err(MakeNmeaError(.InvalidChecksum, "missing '*HH' checksum delimiter"))
+	}
+	let hi = HexNibble(line[starIdx + 1])
+	let lo = HexNibble(line[starIdx + 2])
+	if hi < 0 || lo < 0 {
+		return .Err(MakeNmeaError(.InvalidChecksum, "invalid hex digits in NMEA checksum"))
+	}
+	let expectedCsum = ((hi << 4) | lo) as U8
+
+	// Single pass: printable ASCII check + XOR checksum + comma field splitting.
+	var calc: U8 = 0u8
+	var count: I64 = 0
 	var fieldStart: I64 = 1
-	let end = raw.bodyEnd
-	for pos <= end {
-		if pos == end || raw.buf[pos] == b',' {
-			if sp.count >= NMEA0183_MAX_FIELDS {
+	var i: I64 = 1
+	for i < starIdx {
+		let c = line[i]
+		if c < 0x20u8 || c > 0x7Eu8 || c == b'$' || c == b'!' || c == b'*' {
+			return .Err(MakeNmeaError(.InvalidFormat, "illegal byte inside NMEA 0183 sentence body"))
+		}
+		calc = calc ^ c
+		if c == b',' {
+			if count >= NMEA0183_MAX_FIELDS {
 				return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
 			}
-			sp.starts[sp.count] = fieldStart
-			sp.ends[sp.count] = pos
-			sp.count += 1
+			starts[count] = fieldStart
+			ends[count] = i
+			count += 1
+			fieldStart = i + 1
+		}
+		i += 1
+	}
+	if calc != expectedCsum {
+		return .Err(MakeNmeaError(.InvalidChecksum, "NMEA 0183 XOR checksum mismatch"))
+	}
+	if count >= NMEA0183_MAX_FIELDS {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+	}
+	starts[count] = fieldStart
+	ends[count] = starIdx
+	count += 1
+
+	let t0 = line[1]
+	let t1 = line[2]
+	let s0 = line[3]
+	let s1 = line[4]
+	let s2 = line[5]
+	if !IsUpperAlpha(t0) || !IsUpperAlpha(t1) || !IsUpperAlphaNum(s0) ||
+			!IsUpperAlphaNum(s1) || !IsUpperAlphaNum(s2) {
+		return .Err(MakeNmeaError(.InvalidFormat, "invalid talker or sentence identifier"))
+	}
+	if starIdx > 6 && line[6] != b',' {
+		return .Err(MakeNmeaError(.InvalidFormat, "expected ',' after 5-character NMEA address field"))
+	}
+	let kind = ParseSentenceKind(s0, s1, s2)
+	if startCh != b'$' || kind != expectedKind {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "unexpected NMEA 0183 sentence kind"))
+	}
+	.Ok(SplitMeta{ talker: ParseTalkerId(t0, t1); count: count })
+}
+
+fun SplitFieldsInto(
+	buf: Slice[U8],
+	bodyEnd: I64,
+	var starts: Array[I64, 24],
+	var ends: Array[I64, 24],
+) -> I64 ! NmeaError {
+	var count: I64 = 0
+	var fieldStart: I64 = 1
+	var pos: I64 = 1
+	for pos < bodyEnd {
+		if buf[pos] == b',' {
+			if count >= NMEA0183_MAX_FIELDS {
+				return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+			}
+			starts[count] = fieldStart
+			ends[count] = pos
+			count += 1
 			fieldStart = pos + 1
 		}
 		pos += 1
 	}
+	if count >= NMEA0183_MAX_FIELDS {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+	}
+	starts[count] = fieldStart
+	ends[count] = bodyEnd
+	count += 1
+	.Ok(count)
+}
+
+fun SplitFields(raw: RawSentence) -> FieldSpan ! NmeaError {
+	var sp = FieldSpan{ starts: Array.Zero(); ends: Array.Zero(); count: 0 }
+	let cnt = match SplitFieldsInto(raw.buf.AsSlice(), raw.bodyEnd, var sp.starts, var sp.ends) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	sp.count = cnt
 	.Ok(sp)
 }
 
 /// Parses an unsigned decimal integer field into `I64` without overflow.
+@Inline
 pub fun ParseUintI64(field: Slice[U8]) -> I64 ! NmeaError {
 	let n = field.Len()
 	if n == 0 || n > 18 {
@@ -664,6 +785,7 @@ pub fun ParseUintI64(field: Slice[U8]) -> I64 ! NmeaError {
 
 /// Parses a signed fixed-point decimal field into integer units scaled by `10^fracDigits`
 /// (e.g., `fracDigits = 3` turns `"-12.345"` into `-12345`, `"4.5"` into `4500`).
+@Inline
 pub fun ParseSignedScaled(field: Slice[U8], fracDigits: I64) -> I64 ! NmeaError {
 	let n = field.Len()
 	if n == 0 || fracDigits < 0 || fracDigits > 6 {
@@ -722,16 +844,9 @@ pub fun ParseSignedScaled(field: Slice[U8], fracDigits: I64) -> I64 ! NmeaError 
 	if intCount == 0 && fracCount == 0 {
 		return .Err(MakeNmeaError(.InvalidField, "fixed-point field has no digits"))
 	}
-	var scale: I64 = 1
-	var s: I64 = 0
-	for s < fracDigits {
-		scale *= 10
-		s += 1
-	}
-	var pad = fracDigits - fracCount
-	for pad > 0 {
-		fracPart *= 10
-		pad -= 1
+	let scale = POW10[fracDigits]
+	if fracCount < fracDigits {
+		fracPart *= POW10[fracDigits - fracCount]
 	}
 	var total = intPart * scale + fracPart
 	if roundUp {
@@ -744,6 +859,7 @@ pub fun ParseSignedScaled(field: Slice[U8], fracDigits: I64) -> I64 ! NmeaError 
 }
 
 /// Parses an NMEA 0183 UTC time field (`HHMMSS` or `HHMMSS.sss`).
+@Inline
 pub fun ParseUtcTime(field: Slice[U8]) -> UtcTime ! NmeaError {
 	let n = field.Len()
 	if n == 0 {
@@ -752,16 +868,18 @@ pub fun ParseUtcTime(field: Slice[U8]) -> UtcTime ! NmeaError {
 	if n < 6 {
 		return .Err(MakeNmeaError(.InvalidField, "UTC time field shorter than HHMMSS"))
 	}
-	var i: I64 = 0
-	for i < 6 {
-		if !IsDigit(field[i]) {
-			return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC time HHMMSS"))
-		}
-		i += 1
+	let d0 = field[0]
+	let d1 = field[1]
+	let d2 = field[2]
+	let d3 = field[3]
+	let d4 = field[4]
+	let d5 = field[5]
+	if !IsDigit(d0) || !IsDigit(d1) || !IsDigit(d2) || !IsDigit(d3) || !IsDigit(d4) || !IsDigit(d5) {
+		return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC time HHMMSS"))
 	}
-	let hh = (field[0] - b'0') as I64 * 10 + (field[1] - b'0') as I64
-	let mm = (field[2] - b'0') as I64 * 10 + (field[3] - b'0') as I64
-	let ss = (field[4] - b'0') as I64 * 10 + (field[5] - b'0') as I64
+	let hh = (d0 - b'0') as I64 * 10 + (d1 - b'0') as I64
+	let mm = (d2 - b'0') as I64 * 10 + (d3 - b'0') as I64
+	let ss = (d4 - b'0') as I64 * 10 + (d5 - b'0') as I64
 	if hh > 23 || mm > 59 || ss > 60 {
 		return .Err(MakeNmeaError(.OutOfRange, "UTC time component out of range"))
 	}
@@ -783,9 +901,8 @@ pub fun ParseUtcTime(field: Slice[U8]) -> UtcTime ! NmeaError {
 			fCount += 1
 			fIdx += 1
 		}
-		for fCount < 3 {
-			millis *= 10
-			fCount += 1
+		if fCount < 3 {
+			millis *= POW10[3 - fCount]
 		}
 	}
 	.Ok(UtcTime{
@@ -798,6 +915,7 @@ pub fun ParseUtcTime(field: Slice[U8]) -> UtcTime ! NmeaError {
 }
 
 /// Parses an NMEA 0183 UTC date field (`DDMMYY`, mapped to `2000..2099`).
+@Inline
 pub fun ParseUtcDate(field: Slice[U8]) -> UtcDate ! NmeaError {
 	let n = field.Len()
 	if n == 0 {
@@ -806,16 +924,18 @@ pub fun ParseUtcDate(field: Slice[U8]) -> UtcDate ! NmeaError {
 	if n != 6 {
 		return .Err(MakeNmeaError(.InvalidField, "UTC date field must be 6 digits (DDMMYY)"))
 	}
-	var i: I64 = 0
-	for i < 6 {
-		if !IsDigit(field[i]) {
-			return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC date"))
-		}
-		i += 1
+	let d0 = field[0]
+	let d1 = field[1]
+	let d2 = field[2]
+	let d3 = field[3]
+	let d4 = field[4]
+	let d5 = field[5]
+	if !IsDigit(d0) || !IsDigit(d1) || !IsDigit(d2) || !IsDigit(d3) || !IsDigit(d4) || !IsDigit(d5) {
+		return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC date"))
 	}
-	let dd = (field[0] - b'0') as I64 * 10 + (field[1] - b'0') as I64
-	let mo = (field[2] - b'0') as I64 * 10 + (field[3] - b'0') as I64
-	let yy = (field[4] - b'0') as I64 * 10 + (field[5] - b'0') as I64
+	let dd = (d0 - b'0') as I64 * 10 + (d1 - b'0') as I64
+	let mo = (d2 - b'0') as I64 * 10 + (d3 - b'0') as I64
+	let yy = (d4 - b'0') as I64 * 10 + (d5 - b'0') as I64
 	if mo < 1 || mo > 12 || dd < 1 || dd > 31 {
 		return .Err(MakeNmeaError(.OutOfRange, "UTC date day or month out of range"))
 	}
@@ -829,6 +949,7 @@ pub fun ParseUtcDate(field: Slice[U8]) -> UtcDate ! NmeaError {
 
 /// Parses an NMEA 0183 `DDMM.MMMM` (latitude) or `DDDMM.MMMM` (longitude) pair with
 /// hemisphere (`N`/`S` or `E`/`W`) into integer-safe signed **microdegrees** (`1e-6` deg).
+@Inline
 pub fun ParseCoordMicroDeg(valField: Slice[U8], hemiField: Slice[U8], isLon: Bool) -> I64 ! NmeaError {
 	let n = valField.Len()
 	if hemiField.Len() != 1 {
@@ -892,9 +1013,8 @@ pub fun ParseCoordMicroDeg(valField: Slice[U8], hemiField: Slice[U8], isLon: Boo
 			fCount += 1
 			idx += 1
 		}
-		for fCount < 6 {
-			frac6 *= 10
-			fCount += 1
+		if fCount < 6 {
+			frac6 *= POW10[6 - fCount]
 		}
 		if roundBit {
 			frac6 += 1
@@ -913,27 +1033,25 @@ pub fun ParseCoordMicroDeg(valField: Slice[U8], hemiField: Slice[U8], isLon: Boo
 	.Ok(microDeg)
 }
 
-/// Parses a validated `RawSentence` as a `$xxGGA` fix sentence.
-pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
-	if raw.isEncapsulated || raw.kind != .Gga {
-		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGGA sentence"))
-	}
-	let sp = match SplitFields(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(e)
-	}
-	if sp.count < 15 {
+@Inline
+fun ParseGgaFields(
+	buf: Slice[U8],
+	talker: TalkerId,
+	starts: Slice[I64],
+	ends: Slice[I64],
+	count: I64,
+) -> GgaSentence ! NmeaError {
+	if count < 15 {
 		return .Err(MakeNmeaError(.InvalidFormat, "GGA sentence requires 15 comma-separated fields"))
 	}
-	let buf = raw.buf.AsSlice()
-	let time = match ParseUtcTime(buf[sp.starts[1]..sp.ends[1]]) {
+	let time = match ParseUtcTime(buf[starts[1]..ends[1]]) {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	let latF = buf[sp.starts[2]..sp.ends[2]]
-	let latH = buf[sp.starts[3]..sp.ends[3]]
-	let lonF = buf[sp.starts[4]..sp.ends[4]]
-	let lonH = buf[sp.starts[5]..sp.ends[5]]
+	let latF = buf[starts[2]..ends[2]]
+	let latH = buf[starts[3]..ends[3]]
+	let lonF = buf[starts[4]..ends[4]]
+	let lonH = buf[starts[5]..ends[5]]
 	var hasPos = false
 	var latMicro: I64 = 0
 	var lonMicro: I64 = 0
@@ -948,7 +1066,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		hasPos = true
 	}
-	let qualF = buf[sp.starts[6]..sp.ends[6]]
+	let qualF = buf[starts[6]..ends[6]]
 	var fixQual: U8 = 0u8
 	if qualF.Len() > 0 {
 		let q = match ParseUintI64(qualF) {
@@ -960,7 +1078,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		fixQual = q as U8
 	}
-	let satsF = buf[sp.starts[7]..sp.ends[7]]
+	let satsF = buf[starts[7]..ends[7]]
 	var numSats: U8 = 0u8
 	if satsF.Len() > 0 {
 		let ns = match ParseUintI64(satsF) {
@@ -972,7 +1090,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		numSats = ns as U8
 	}
-	let hdopF = buf[sp.starts[8]..sp.ends[8]]
+	let hdopF = buf[starts[8]..ends[8]]
 	var hasHdop = false
 	var hdopMilli: I64 = 0
 	if hdopF.Len() > 0 {
@@ -982,7 +1100,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		hasHdop = true
 	}
-	let altF = buf[sp.starts[9]..sp.ends[9]]
+	let altF = buf[starts[9]..ends[9]]
 	var hasAlt = false
 	var altMm: I64 = 0
 	if altF.Len() > 0 {
@@ -992,7 +1110,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		hasAlt = true
 	}
-	let geoidF = buf[sp.starts[11]..sp.ends[11]]
+	let geoidF = buf[starts[11]..ends[11]]
 	var hasGeoid = false
 	var geoidMm: I64 = 0
 	if geoidF.Len() > 0 {
@@ -1002,7 +1120,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		hasGeoid = true
 	}
-	let ageF = buf[sp.starts[13]..sp.ends[13]]
+	let ageF = buf[starts[13]..ends[13]]
 	var hasAge = false
 	var ageMilli: I64 = 0
 	if ageF.Len() > 0 {
@@ -1012,7 +1130,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		}
 		hasAge = true
 	}
-	let stnF = buf[sp.starts[14]..sp.ends[14]]
+	let stnF = buf[starts[14]..ends[14]]
 	var hasStn = false
 	var stnId: U16 = 0u16
 	if stnF.Len() > 0 {
@@ -1027,7 +1145,7 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 		hasStn = true
 	}
 	.Ok(GgaSentence{
-		talker: raw.talker
+		talker: talker
 		time: time
 		hasPosition: hasPos
 		latMicroDeg: latMicro
@@ -1047,41 +1165,56 @@ pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
 	})
 }
 
-/// Validates and parses a `$xxGGA` sentence directly from raw bytes (zero allocation).
-pub fun ParseGga(line: Slice[U8]) -> GgaSentence ! NmeaError {
-	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
-		.Ok(v) => v
+/// Parses a validated `RawSentence` as a `$xxGGA` fix sentence.
+pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Gga {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGGA sentence"))
+	}
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let buf = raw.buf.AsSlice()
+	let cnt = match SplitFieldsInto(buf, raw.bodyEnd, var starts, var ends) {
+		.Ok(c) => c
 		.Err(e) => return .Err(e)
 	}
-	ParseGgaRaw(raw)
+	ParseGgaFields(buf, raw.talker, starts.AsSlice(), ends.AsSlice(), cnt)
 }
 
-/// Parses a validated `RawSentence` as a `$xxRMC` sentence.
-pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
-	if raw.isEncapsulated || raw.kind != .Rmc {
-		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxRMC sentence"))
-	}
-	let sp = match SplitFields(raw) {
+/// Validates and parses a `$xxGGA` sentence directly from raw bytes (zero allocation, single pass).
+pub fun ParseGga(line: Slice[U8]) -> GgaSentence ! NmeaError {
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let meta = match ValidateAndSplitLine(line, NMEA0183_EXT_MAX_LEN, .Gga, var starts, var ends) {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	if sp.count < 12 {
+	ParseGgaFields(line, meta.talker, starts.AsSlice(), ends.AsSlice(), meta.count)
+}
+
+@Inline
+fun ParseRmcFields(
+	buf: Slice[U8],
+	talker: TalkerId,
+	starts: Slice[I64],
+	ends: Slice[I64],
+	count: I64,
+) -> RmcSentence ! NmeaError {
+	if count < 12 {
 		return .Err(MakeNmeaError(.InvalidFormat, "RMC sentence requires at least 12 fields"))
 	}
-	let buf = raw.buf.AsSlice()
-	let time = match ParseUtcTime(buf[sp.starts[1]..sp.ends[1]]) {
+	let time = match ParseUtcTime(buf[starts[1]..ends[1]]) {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	let statusF = buf[sp.starts[2]..sp.ends[2]]
+	let statusF = buf[starts[2]..ends[2]]
 	if statusF.Len() != 1 || (statusF[0] != b'A' && statusF[0] != b'V') {
 		return .Err(MakeNmeaError(.InvalidField, "RMC status must be 'A' or 'V'"))
 	}
 	let active = statusF[0] == b'A'
-	let latF = buf[sp.starts[3]..sp.ends[3]]
-	let latH = buf[sp.starts[4]..sp.ends[4]]
-	let lonF = buf[sp.starts[5]..sp.ends[5]]
-	let lonH = buf[sp.starts[6]..sp.ends[6]]
+	let latF = buf[starts[3]..ends[3]]
+	let latH = buf[starts[4]..ends[4]]
+	let lonF = buf[starts[5]..ends[5]]
+	let lonH = buf[starts[6]..ends[6]]
 	var hasPos = false
 	var latMicro: I64 = 0
 	var lonMicro: I64 = 0
@@ -1096,7 +1229,7 @@ pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
 		}
 		hasPos = true
 	}
-	let spdF = buf[sp.starts[7]..sp.ends[7]]
+	let spdF = buf[starts[7]..ends[7]]
 	var hasSpd = false
 	var spdMk: I64 = 0
 	if spdF.Len() > 0 {
@@ -1106,7 +1239,7 @@ pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
 		}
 		hasSpd = true
 	}
-	let crsF = buf[sp.starts[8]..sp.ends[8]]
+	let crsF = buf[starts[8]..ends[8]]
 	var hasCrs = false
 	var crsMd: I64 = 0
 	if crsF.Len() > 0 {
@@ -1116,12 +1249,12 @@ pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
 		}
 		hasCrs = true
 	}
-	let date = match ParseUtcDate(buf[sp.starts[9]..sp.ends[9]]) {
+	let date = match ParseUtcDate(buf[starts[9]..ends[9]]) {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	let mvF = buf[sp.starts[10]..sp.ends[10]]
-	let mvH = buf[sp.starts[11]..sp.ends[11]]
+	let mvF = buf[starts[10]..ends[10]]
+	let mvH = buf[starts[11]..ends[11]]
 	var hasMv = false
 	var mvMd: I64 = 0
 	if mvF.Len() > 0 {
@@ -1137,14 +1270,14 @@ pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
 		hasMv = true
 	}
 	var modeInd: U8 = 0u8
-	if sp.count >= 13 {
-		let mF = buf[sp.starts[12]..sp.ends[12]]
+	if count >= 13 {
+		let mF = buf[starts[12]..ends[12]]
 		if mF.Len() == 1 {
 			modeInd = mF[0]
 		}
 	}
 	.Ok(RmcSentence{
-		talker: raw.talker
+		talker: talker
 		time: time
 		active: active
 		hasPosition: hasPos
@@ -1161,13 +1294,30 @@ pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
 	})
 }
 
-/// Validates and parses a `$xxRMC` sentence directly from raw bytes (zero allocation).
+/// Parses a validated `RawSentence` as a `$xxRMC` sentence.
+pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Rmc {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxRMC sentence"))
+	}
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let buf = raw.buf.AsSlice()
+	let cnt = match SplitFieldsInto(buf, raw.bodyEnd, var starts, var ends) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	ParseRmcFields(buf, raw.talker, starts.AsSlice(), ends.AsSlice(), cnt)
+}
+
+/// Validates and parses a `$xxRMC` sentence directly from raw bytes (zero allocation, single pass).
 pub fun ParseRmc(line: Slice[U8]) -> RmcSentence ! NmeaError {
-	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let meta = match ValidateAndSplitLine(line, NMEA0183_EXT_MAX_LEN, .Rmc, var starts, var ends) {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	ParseRmcRaw(raw)
+	ParseRmcFields(line, meta.talker, starts.AsSlice(), ends.AsSlice(), meta.count)
 }
 
 /// Parses a validated `RawSentence` as a `$xxVTG` sentence.

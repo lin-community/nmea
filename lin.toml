@@ -1,6 +1,6 @@
 [package]
 name = "nmea"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal NMEA 0183 streaming parser/formatter and NMEA 2000 (ISO 11783 / J1939) PGN & Fast-Packet codec over can."
@@ -8,4 +8,4 @@ description_zh = "零 GC 纯 Lin 裸机 NMEA 0183 流式解析/格式化器与�
 license = "Apache-2.0"
 
 [dependencies]
-can = { pkg = "lin-community/can", version = "^0.1.2" }
+can = { pkg = "lin-community/can", version = "^0.1.3" }

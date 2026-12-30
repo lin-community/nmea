@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Zero-GC, 100% pure-Lin bare-metal (`@NoGC` / `--bare`) NMEA 0183 streaming parser/formatter and NMEA 2000 (ISO 11783 / J1939) PGN & Fast-Packet codec built directly on `lin-community/can`. Compiles cleanly with zero warnings across `--bare`, `--bare --target aarch64-none`, `--bare --target riscv64-none`, `wasm32-wasi`, `js-none`, `native`, and `x86_64-linux`. Requires Lin `>=0.22.0`.
+Zero-GC, 100% pure-Lin bare-metal (`@NoGC` / `--bare`) NMEA 0183 streaming parser/formatter and NMEA 2000 (ISO 11783 / J1939) PGN & Fast-Packet codec built directly on `lin-community/can`. Compiles cleanly with zero warnings across `--bare`, `--bare --target aarch64-none`, `--bare --target riscv64-none`, `wasm32-wasi`, `js-none`, `native`, `x86_64-linux`, and `x86_64-windows`. Requires Lin `>=0.22.0-rc.1`.
 
 ## Features
 
@@ -25,7 +25,7 @@ Zero-GC, 100% pure-Lin bare-metal (`@NoGC` / `--bare`) NMEA 0183 streaming parse
 
 ```toml
 [dependencies]
-nmea = { pkg = "lin-community/nmea", version = "^0.1.0" }
+nmea = { pkg = "lin-community/nmea", version = "^0.1.1" }
 ```
 
 ```lin
@@ -42,14 +42,14 @@ fun ParseFix() -> I64 {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 --time 150ms` (`aarch64-macos`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on official `Lin 0.22.0-rc.1` (`aarch64-macos`):
 
-| Benchmark | Median | Throughput | Alloc / op |
-| --- | ---: | ---: | ---: |
-| `BenchNmea0183ParseGga` | 892.7 ns | 71.6 MB/s | 0 B / 0 allocs |
-| `BenchNmea0183ParseRmc` | 897.8 ns | 74.4 MB/s | 0 B / 0 allocs |
-| `BenchNmea2000FastPacketReassemble43B` | 892.2 ns | 46.0 MB/s | 0 B / 0 allocs |
-| `BenchNmea2000FastPacketReassemble223B` | 3.1 us | 69.1 MB/s | 0 B / 0 allocs |
+| Benchmark | `0.1.0` | `0.1.1` | Speedup | Throughput (`0.1.1`) | Alloc / op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchNmea0183ParseGga` | `858.3 ns` | `498.2 ns` | `1.72x` | `128.3 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea0183ParseRmc` | `815.8 ns` | `490.2 ns` | `1.66x` | `136.2 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea2000FastPacketReassemble43B` | `707.6 ns` | `648.9 ns` | `1.09x` | `63.2 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea2000FastPacketReassemble223B` | `3.0 us` | `2.5 us` | `1.20x` | `85.3 MB/s` | `0 B / 0 allocs` |
 
 ## License
 

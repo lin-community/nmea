@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-零 GC、100% 纯 Lin 裸机（`@NoGC` / `--bare`）NMEA 0183 流式解析/格式化器与基于 `lin-community/can` 的 NMEA 2000（ISO 11783 / J1939）PGN 及 Fast-Packet 多帧编解码库。全面零警告通过 `--bare`、`--bare --target aarch64-none`、`--bare --target riscv64-none`、`wasm32-wasi`、`js-none`、`native` 与 `x86_64-linux` 检查。需要 Lin `>=0.22.0`。
+零 GC、100% 纯 Lin 裸机（`@NoGC` / `--bare`）NMEA 0183 流式解析/格式化器与基于 `lin-community/can` 的 NMEA 2000（ISO 11783 / J1939）PGN 及 Fast-Packet 多帧编解码库。全面零警告通过 `--bare`、`--bare --target aarch64-none`、`--bare --target riscv64-none`、`wasm32-wasi`、`js-none`、`native`、`x86_64-linux` 与 `x86_64-windows` 检查。需要 Lin `>=0.22.0-rc.1`。
 
 ## 核心特性
 
@@ -25,7 +25,7 @@
 
 ```toml
 [dependencies]
-nmea = { pkg = "lin-community/nmea", version = "^0.1.0" }
+nmea = { pkg = "lin-community/nmea", version = "^0.1.1" }
 ```
 
 ```lin
@@ -42,14 +42,14 @@ fun ParseFix() -> I64 {
 
 ## 基准测试
 
-`lin bench --samples 3 --time 150ms`（`aarch64-macos`）实测结果：
+实测环境：官方 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms .`）：
 
-| 基准项 | 中位数 | 吞吐量 | 每次分配 |
-| --- | ---: | ---: | ---: |
-| `BenchNmea0183ParseGga` | 892.7 ns | 71.6 MB/s | 0 B / 0 allocs |
-| `BenchNmea0183ParseRmc` | 897.8 ns | 74.4 MB/s | 0 B / 0 allocs |
-| `BenchNmea2000FastPacketReassemble43B` | 892.2 ns | 46.0 MB/s | 0 B / 0 allocs |
-| `BenchNmea2000FastPacketReassemble223B` | 3.1 us | 69.1 MB/s | 0 B / 0 allocs |
+| 基准项 | `0.1.0` | `0.1.1` | 加速比 | 吞吐量（`0.1.1`） | 每次分配 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchNmea0183ParseGga` | `858.3 ns` | `498.2 ns` | `1.72x` | `128.3 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea0183ParseRmc` | `815.8 ns` | `490.2 ns` | `1.66x` | `136.2 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea2000FastPacketReassemble43B` | `707.6 ns` | `648.9 ns` | `1.09x` | `63.2 MB/s` | `0 B / 0 allocs` |
+| `BenchNmea2000FastPacketReassemble223B` | `3.0 us` | `2.5 us` | `1.20x` | `85.3 MB/s` | `0 B / 0 allocs` |
 
 ## 许可证
 

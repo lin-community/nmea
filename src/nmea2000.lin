@@ -233,6 +233,7 @@ fun WriteI64Le223(var dst: Array[U8, 223], off: I64, v: I64) {
 
 /// Extracts Priority, Reserved, DP, PF, PS, Source Address, Destination Address,
 /// and 18-bit PGN from a 29-bit extended CAN identifier.
+@Inline
 pub fun ParseN2kId(canId: U32) -> N2kCanId ! NmeaError {
 	if canId > can.CAN_EXT_ID_MAX {
 		return .Err(MakeNmeaError(.InvalidCanFrame, "CAN ID exceeds 29-bit extended identifier range"))
@@ -429,7 +430,7 @@ def FastPacketReassembler {
 		let seq = (hdr >> 5u8) & 0x07u8
 		let frameIdx = hdr & 0x1Fu8
 
-		// Locate matching slot for (pgn, srcAddr)
+		// Locate matching slot for (pgn, srcAddr); continuation frames break immediately on match.
 		var matchIdx: I64 = -1
 		var freeIdx: I64 = -1
 		var i: I64 = 0
@@ -437,6 +438,9 @@ def FastPacketReassembler {
 			if self.slots[i].active {
 				if self.slots[i].pgn == n2kId.pgn && self.slots[i].srcAddr == n2kId.srcAddr {
 					matchIdx = i
+					if frameIdx != 0u8 {
+						break
+					}
 				} else if nowMs >= self.slots[i].lastMs && nowMs - self.slots[i].lastMs > self.timeoutMs {
 					self.slots[i].active = false
 					if freeIdx < 0 {
@@ -473,13 +477,7 @@ def FastPacketReassembler {
 			}
 			if take >= totalLen {
 				self.slots[targetIdx].active = false
-				var outData: Array[U8, 223] = Array.Zero()
-				var m: I64 = 0
-				for m < totalLen {
-					outData[m] = self.slots[targetIdx].data[m]
-					m += 1
-				}
-				return .Ok(.Some(FastPacketMessage{ id: n2kId; len: totalLen; data: outData }))
+				return .Ok(.Some(FastPacketMessage{ id: n2kId; len: totalLen; data: self.slots[targetIdx].data }))
 			}
 			self.slots[targetIdx].active = true
 			self.slots[targetIdx].pgn = n2kId.pgn
@@ -524,21 +522,16 @@ def FastPacketReassembler {
 			self.slots[matchIdx].data[baseOff + k] = frame.data[1 + k]
 			k += 1
 		}
-		self.slots[matchIdx].receivedLen = baseOff + take
+		let newLen = baseOff + take
+		self.slots[matchIdx].receivedLen = newLen
 		self.slots[matchIdx].nextFrameIdx = frameIdx + 1u8
 		self.slots[matchIdx].lastMs = nowMs
 
-		if self.slots[matchIdx].receivedLen >= self.slots[matchIdx].totalLen {
+		if newLen >= self.slots[matchIdx].totalLen {
 			let msgLen = self.slots[matchIdx].totalLen
 			let msgId = self.slots[matchIdx].id
-			var outData: Array[U8, 223] = Array.Zero()
-			var m: I64 = 0
-			for m < msgLen {
-				outData[m] = self.slots[matchIdx].data[m]
-				m += 1
-			}
 			self.slots[matchIdx].active = false
-			return .Ok(.Some(FastPacketMessage{ id: msgId; len: msgLen; data: outData }))
+			return .Ok(.Some(FastPacketMessage{ id: msgId; len: msgLen; data: self.slots[matchIdx].data }))
 		}
 		.Ok(.None)
 	}
@@ -608,6 +601,7 @@ pub fun EncodePgn129026Frame(priority: U8, srcAddr: U8, msg: Pgn129026CogSog) ->
 }
 
 /// Decodes PGN 129029 (GNSS Position Data) from a reassembled Fast-Packet payload (`>= 43` bytes).
+@Inline
 pub fun DecodePgn129029(payload: Slice[U8]) -> Pgn129029GnssPosition ! NmeaError {
 	if payload.Len() < 43 {
 		return .Err(MakeNmeaError(.InvalidFormat, "PGN 129029 requires at least 43 bytes"))
