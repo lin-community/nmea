@@ -1,0 +1,322 @@
+//! Zero-allocation `@NoGC` NMEA 0183 field splitting and deterministic integer fixed-point
+//! primitives (unsigned integers, scaled decimals, UTC time/date, and microdegree coordinates).
+
+@file:NoGC
+
+struct FieldSpan {
+	starts: Array[I64, 24]
+	ends: Array[I64, 24]
+	count: I64
+}
+
+const POW10: Array[I64, 7] = [1, 10, 100, 1000, 10000, 100000, 1000000]
+
+fun SplitFieldsInto(
+	buf: Slice[U8],
+	bodyEnd: I64,
+	var starts: Array[I64, 24],
+	var ends: Array[I64, 24],
+) -> I64 ! NmeaError {
+	var count: I64 = 0
+	var fieldStart: I64 = 1
+	var pos: I64 = 1
+	for pos < bodyEnd {
+		if buf[pos] == b',' {
+			if count >= NMEA0183_MAX_FIELDS {
+				return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+			}
+			starts[count] = fieldStart
+			ends[count] = pos
+			count += 1
+			fieldStart = pos + 1
+		}
+		pos += 1
+	}
+	if count >= NMEA0183_MAX_FIELDS {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+	}
+	starts[count] = fieldStart
+	ends[count] = bodyEnd
+	count += 1
+	.Ok(count)
+}
+
+fun SplitFields(raw: RawSentence) -> FieldSpan ! NmeaError {
+	var sp = FieldSpan{ starts: Array.Zero(); ends: Array.Zero(); count: 0 }
+	let cnt = match SplitFieldsInto(raw.buf.AsSlice(), raw.bodyEnd, var sp.starts, var sp.ends) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	sp.count = cnt
+	.Ok(sp)
+}
+
+/// Parses an unsigned decimal integer field into `I64` without overflow.
+@Inline
+pub fun ParseUintI64(field: Slice[U8]) -> I64 ! NmeaError {
+	let n = field.Len()
+	if n == 0 || n > 18 {
+		return .Err(MakeNmeaError(.InvalidField, "empty or overly long unsigned integer field"))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = field[i]
+		if !IsDigit(c) {
+			return .Err(MakeNmeaError(.InvalidField, "non-digit byte in integer field"))
+		}
+		acc = acc * 10 + (c - b'0') as I64
+		i += 1
+	}
+	.Ok(acc)
+}
+
+/// Parses a signed fixed-point decimal field into integer units scaled by `10^fracDigits`
+/// (e.g., `fracDigits = 3` turns `"-12.345"` into `-12345`, `"4.5"` into `4500`).
+@Inline
+pub fun ParseSignedScaled(field: Slice[U8], fracDigits: I64) -> I64 ! NmeaError {
+	let n = field.Len()
+	if n == 0 || fracDigits < 0 || fracDigits > 6 {
+		return .Err(MakeNmeaError(.InvalidField, "empty or invalid fixed-point field"))
+	}
+	var i: I64 = 0
+	var neg = false
+	if field[0] == b'-' {
+		neg = true
+		i = 1
+	} else if field[0] == b'+' {
+		i = 1
+	}
+	if i >= n {
+		return .Err(MakeNmeaError(.InvalidField, "sign without digits"))
+	}
+	var intPart: I64 = 0
+	var intCount: I64 = 0
+	var seenDot = false
+	for i < n {
+		let c = field[i]
+		if c == b'.' {
+			seenDot = true
+			i += 1
+			break
+		}
+		if !IsDigit(c) {
+			return .Err(MakeNmeaError(.InvalidField, "non-digit in fixed-point integer part"))
+		}
+		if intCount >= 11 {
+			return .Err(MakeNmeaError(.OutOfRange, "fixed-point integer part overflow"))
+		}
+		intPart = intPart * 10 + (c - b'0') as I64
+		intCount += 1
+		i += 1
+	}
+	var fracPart: I64 = 0
+	var fracCount: I64 = 0
+	var roundUp = false
+	if seenDot {
+		for i < n {
+			let c = field[i]
+			if !IsDigit(c) {
+				return .Err(MakeNmeaError(.InvalidField, "non-digit in fixed-point fractional part"))
+			}
+			let d = (c - b'0') as I64
+			if fracCount < fracDigits {
+				fracPart = fracPart * 10 + d
+			} else if fracCount == fracDigits && d >= 5 {
+				roundUp = true
+			}
+			fracCount += 1
+			i += 1
+		}
+	}
+	if intCount == 0 && fracCount == 0 {
+		return .Err(MakeNmeaError(.InvalidField, "fixed-point field has no digits"))
+	}
+	let scale = POW10[fracDigits]
+	if fracCount < fracDigits {
+		fracPart *= POW10[fracDigits - fracCount]
+	}
+	var total = intPart * scale + fracPart
+	if roundUp {
+		total += 1
+	}
+	if neg {
+		total = -total
+	}
+	.Ok(total)
+}
+
+/// Parses an NMEA 0183 UTC time field (`HHMMSS` or `HHMMSS.sss`).
+@Inline
+pub fun ParseUtcTime(field: Slice[U8]) -> UtcTime ! NmeaError {
+	let n = field.Len()
+	if n == 0 {
+		return .Ok(UtcTime{})
+	}
+	if n < 6 {
+		return .Err(MakeNmeaError(.InvalidField, "UTC time field shorter than HHMMSS"))
+	}
+	let d0 = field[0]
+	let d1 = field[1]
+	let d2 = field[2]
+	let d3 = field[3]
+	let d4 = field[4]
+	let d5 = field[5]
+	if !IsDigit(d0) || !IsDigit(d1) || !IsDigit(d2) || !IsDigit(d3) || !IsDigit(d4) || !IsDigit(d5) {
+		return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC time HHMMSS"))
+	}
+	let hh = (d0 - b'0') as I64 * 10 + (d1 - b'0') as I64
+	let mm = (d2 - b'0') as I64 * 10 + (d3 - b'0') as I64
+	let ss = (d4 - b'0') as I64 * 10 + (d5 - b'0') as I64
+	if hh > 23 || mm > 59 || ss > 60 {
+		return .Err(MakeNmeaError(.OutOfRange, "UTC time component out of range"))
+	}
+	var millis: I64 = 0
+	if n > 6 {
+		if field[6] != b'.' || n == 7 {
+			return .Err(MakeNmeaError(.InvalidField, "malformed fractional seconds in UTC time"))
+		}
+		var fIdx: I64 = 7
+		var fCount: I64 = 0
+		for fIdx < n {
+			let c = field[fIdx]
+			if !IsDigit(c) {
+				return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC fractional seconds"))
+			}
+			if fCount < 3 {
+				millis = millis * 10 + (c - b'0') as I64
+			}
+			fCount += 1
+			fIdx += 1
+		}
+		if fCount < 3 {
+			millis *= POW10[3 - fCount]
+		}
+	}
+	.Ok(UtcTime{
+		valid: true
+		hour: hh as U8
+		minute: mm as U8
+		second: ss as U8
+		millis: millis as U16
+	})
+}
+
+/// Parses an NMEA 0183 UTC date field (`DDMMYY`, mapped to `2000..2099`).
+@Inline
+pub fun ParseUtcDate(field: Slice[U8]) -> UtcDate ! NmeaError {
+	let n = field.Len()
+	if n == 0 {
+		return .Ok(UtcDate{})
+	}
+	if n != 6 {
+		return .Err(MakeNmeaError(.InvalidField, "UTC date field must be 6 digits (DDMMYY)"))
+	}
+	let d0 = field[0]
+	let d1 = field[1]
+	let d2 = field[2]
+	let d3 = field[3]
+	let d4 = field[4]
+	let d5 = field[5]
+	if !IsDigit(d0) || !IsDigit(d1) || !IsDigit(d2) || !IsDigit(d3) || !IsDigit(d4) || !IsDigit(d5) {
+		return .Err(MakeNmeaError(.InvalidField, "non-digit in UTC date"))
+	}
+	let dd = (d0 - b'0') as I64 * 10 + (d1 - b'0') as I64
+	let mo = (d2 - b'0') as I64 * 10 + (d3 - b'0') as I64
+	let yy = (d4 - b'0') as I64 * 10 + (d5 - b'0') as I64
+	if mo < 1 || mo > 12 || dd < 1 || dd > 31 {
+		return .Err(MakeNmeaError(.OutOfRange, "UTC date day or month out of range"))
+	}
+	.Ok(UtcDate{
+		valid: true
+		year: (2000 + yy) as U16
+		month: mo as U8
+		day: dd as U8
+	})
+}
+
+/// Parses an NMEA 0183 `DDMM.MMMM` (latitude) or `DDDMM.MMMM` (longitude) pair with
+/// hemisphere (`N`/`S` or `E`/`W`) into integer-safe signed **microdegrees** (`1e-6` deg).
+@Inline
+pub fun ParseCoordMicroDeg(valField: Slice[U8], hemiField: Slice[U8], isLon: Bool) -> I64 ! NmeaError {
+	let n = valField.Len()
+	if hemiField.Len() != 1 {
+		return .Err(MakeNmeaError(.InvalidField, "hemisphere field must be 1 byte"))
+	}
+	let hemi = hemiField[0]
+	var neg = false
+	if isLon {
+		if hemi == b'W' {
+			neg = true
+		} else if hemi != b'E' {
+			return .Err(MakeNmeaError(.InvalidField, "longitude hemisphere must be 'E' or 'W'"))
+		}
+	} else {
+		if hemi == b'S' {
+			neg = true
+		} else if hemi != b'N' {
+			return .Err(MakeNmeaError(.InvalidField, "latitude hemisphere must be 'N' or 'S'"))
+		}
+	}
+	let degDigits: I64 = if isLon { 3 } else { 2 }
+	let minIntDigits = degDigits + 2
+	if n < minIntDigits {
+		return .Err(MakeNmeaError(.InvalidField, "coordinate field too short"))
+	}
+	var deg: I64 = 0
+	var i: I64 = 0
+	for i < degDigits {
+		if !IsDigit(valField[i]) {
+			return .Err(MakeNmeaError(.InvalidField, "non-digit in coordinate degrees"))
+		}
+		deg = deg * 10 + (valField[i] - b'0') as I64
+		i += 1
+	}
+	if !IsDigit(valField[degDigits]) || !IsDigit(valField[degDigits + 1]) {
+		return .Err(MakeNmeaError(.InvalidField, "non-digit in coordinate minutes"))
+	}
+	let minInt = (valField[degDigits] - b'0') as I64 * 10 + (valField[degDigits + 1] - b'0') as I64
+	if minInt >= 60 {
+		return .Err(MakeNmeaError(.OutOfRange, "coordinate minutes must be < 60"))
+	}
+	var frac6: I64 = 0
+	if n > minIntDigits {
+		if valField[minIntDigits] != b'.' || n == minIntDigits + 1 {
+			return .Err(MakeNmeaError(.InvalidField, "malformed fractional minutes in coordinate"))
+		}
+		var idx = minIntDigits + 1
+		var fCount: I64 = 0
+		var roundBit = false
+		for idx < n {
+			let c = valField[idx]
+			if !IsDigit(c) {
+				return .Err(MakeNmeaError(.InvalidField, "non-digit in coordinate fractional minutes"))
+			}
+			let d = (c - b'0') as I64
+			if fCount < 6 {
+				frac6 = frac6 * 10 + d
+			} else if fCount == 6 && d >= 5 {
+				roundBit = true
+			}
+			fCount += 1
+			idx += 1
+		}
+		if fCount < 6 {
+			frac6 *= POW10[6 - fCount]
+		}
+		if roundBit {
+			frac6 += 1
+		}
+	}
+	let totalMicroMin = minInt * 1000000 + frac6
+	let maxDeg: I64 = if isLon { 180 } else { 90 }
+	if deg > maxDeg || (deg == maxDeg && totalMicroMin > 0) {
+		return .Err(MakeNmeaError(.OutOfRange, "coordinate out of geographic bounds"))
+	}
+	let microFromMin = (totalMicroMin + 30) / 60
+	var microDeg = deg * 1000000 + microFromMin
+	if neg {
+		microDeg = -microDeg
+	}
+	.Ok(microDeg)
+}

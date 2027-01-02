@@ -1,0 +1,341 @@
+//! Zero-allocation `@NoGC` NMEA 0183 sentence formatters (`GGA`, `RMC`, `VTG`, `GLL`, generic framing).
+
+@file:NoGC
+
+struct BufWriter {
+	pos: I64
+	overflow: Bool
+}
+
+def BufWriter {
+	fun PushByte(var self, var dst: Array[U8, 128], b: U8) {
+		// Keep 5 bytes reserved for `*HH\r\n` when writing body
+		if self.pos >= 123 {
+			self.overflow = true
+			return
+		}
+		dst[self.pos] = b
+		self.pos += 1
+	}
+
+	fun PushFixedDigits(var self, var dst: Array[U8, 128], val: I64, width: I64) {
+		var tmp: Array[U8, 16] = Array.Zero()
+		var v = if val < 0 { -val } else { val }
+		var i = width - 1
+		for i >= 0 {
+			tmp[i] = b'0' + (v % 10) as U8
+			v /= 10
+			i -= 1
+		}
+		var k: I64 = 0
+		for k < width {
+			self.PushByte(var dst, tmp[k])
+			k += 1
+		}
+	}
+
+	fun PushUint(var self, var dst: Array[U8, 128], val: I64) {
+		if val == 0 {
+			self.PushByte(var dst, b'0')
+			return
+		}
+		var tmp: Array[U8, 20] = Array.Zero()
+		var v = val
+		var n: I64 = 0
+		for v > 0 {
+			tmp[n] = b'0' + (v % 10) as U8
+			v /= 10
+			n += 1
+		}
+		var k = n - 1
+		for k >= 0 {
+			self.PushByte(var dst, tmp[k])
+			k -= 1
+		}
+	}
+
+	fun PushSignedScaled(var self, var dst: Array[U8, 128], val: I64, scaleDigits: I64, emitFrac: I64) {
+		var v = val
+		if v < 0 {
+			self.PushByte(var dst, b'-')
+			v = -v
+		}
+		var scale: I64 = 1
+		var i: I64 = 0
+		for i < scaleDigits {
+			scale *= 10
+			i += 1
+		}
+		let whole = v / scale
+		var frac = v % scale
+		self.PushUint(var dst, whole)
+		if emitFrac > 0 {
+			self.PushByte(var dst, b'.')
+			// Adjust frac from scaleDigits down to emitFrac
+			var diff = scaleDigits - emitFrac
+			for diff > 0 {
+				frac /= 10
+				diff -= 1
+			}
+			self.PushFixedDigits(var dst, frac, emitFrac)
+		}
+	}
+
+	fun PushUtcTime(var self, var dst: Array[U8, 128], t: UtcTime) {
+		if !t.valid {
+			return
+		}
+		self.PushFixedDigits(var dst, t.hour as I64, 2)
+		self.PushFixedDigits(var dst, t.minute as I64, 2)
+		self.PushFixedDigits(var dst, t.second as I64, 2)
+		if t.millis > 0u16 {
+			self.PushByte(var dst, b'.')
+			self.PushFixedDigits(var dst, t.millis as I64, 3)
+		}
+	}
+
+	fun PushUtcDate(var self, var dst: Array[U8, 128], d: UtcDate) {
+		if !d.valid {
+			return
+		}
+		self.PushFixedDigits(var dst, d.day as I64, 2)
+		self.PushFixedDigits(var dst, d.month as I64, 2)
+		self.PushFixedDigits(var dst, d.year as I64 % 100, 2)
+	}
+
+	fun PushCoord(var self, var dst: Array[U8, 128], microDeg: I64, isLon: Bool) {
+		let neg = microDeg < 0
+		let absMicro = if neg { -microDeg } else { microDeg }
+		var deg = absMicro / 1000000
+		let remMicro = absMicro % 1000000
+		// Convert remMicro (1e-6 deg) to ten-thousandths of a minute (1e-4 min): remMicro * 60 / 100
+		var min1e4 = (remMicro * 60 + 50) / 100
+		if min1e4 >= 600000 {
+			deg += 1
+			min1e4 -= 600000
+		}
+		let minInt = min1e4 / 10000
+		let minFrac4 = min1e4 % 10000
+		let degWidth: I64 = if isLon { 3 } else { 2 }
+		self.PushFixedDigits(var dst, deg, degWidth)
+		self.PushFixedDigits(var dst, minInt, 2)
+		self.PushByte(var dst, b'.')
+		self.PushFixedDigits(var dst, minFrac4, 4)
+		self.PushByte(var dst, b',')
+		if isLon {
+			self.PushByte(var dst, if neg { b'W' } else { b'E' })
+		} else {
+			self.PushByte(var dst, if neg { b'S' } else { b'N' })
+		}
+	}
+
+	fun Finalize(var self, var dst: Array[U8, 128]) -> I64 ! NmeaError {
+		if self.overflow || self.pos < 1 || self.pos > 123 {
+			return .Err(MakeNmeaError(.BufferTooSmall, "formatted NMEA 0183 sentence exceeds 128-byte buffer"))
+		}
+		let csum = ComputeXorChecksum(dst.AsSlice()[1..self.pos])
+		dst[self.pos] = b'*'
+		dst[self.pos + 1] = ToHexUpper((csum >> 4u8) & 0x0Fu8)
+		dst[self.pos + 2] = ToHexUpper(csum & 0x0Fu8)
+		dst[self.pos + 3] = b'\r'
+		dst[self.pos + 4] = b'\n'
+		.Ok(self.pos + 5)
+	}
+}
+
+/// Frames an arbitrary body with `startChar` (`$` or `!`), `*HH` XOR checksum, and `\r\n`.
+pub fun FormatSentence(startChar: U8, body: Slice[U8], var dst: Array[U8, 128]) -> I64 ! NmeaError {
+	if startChar != b'$' && startChar != b'!' {
+		return .Err(MakeNmeaError(.InvalidStart, "startChar must be '$' or '!'"))
+	}
+	if body.Len() + 6 > NMEA0183_EXT_MAX_LEN {
+		return .Err(MakeNmeaError(.BufferTooSmall, "sentence body exceeds 128-byte output buffer"))
+	}
+	var w = BufWriter{ pos: 0; overflow: false }
+	w.PushByte(var dst, startChar)
+	var i: I64 = 0
+	for i < body.Len() {
+		w.PushByte(var dst, body[i])
+		i += 1
+	}
+	w.Finalize(var dst)
+}
+
+/// Formats a `GgaSentence` into `dst` with `*HH\r\n`, returning bytes written.
+pub fun FormatGga(s: GgaSentence, var dst: Array[U8, 128]) -> I64 ! NmeaError {
+	let tb = s.talker.ToBytes()
+	var w = BufWriter{ pos: 0; overflow: false }
+	w.PushByte(var dst, b'$')
+	w.PushByte(var dst, tb[0])
+	w.PushByte(var dst, tb[1])
+	w.PushByte(var dst, b'G')
+	w.PushByte(var dst, b'G')
+	w.PushByte(var dst, b'A')
+	w.PushByte(var dst, b',')
+	w.PushUtcTime(var dst, s.time)
+	w.PushByte(var dst, b',')
+	if s.hasPosition {
+		w.PushCoord(var dst, s.latMicroDeg, false)
+		w.PushByte(var dst, b',')
+		w.PushCoord(var dst, s.lonMicroDeg, true)
+	} else {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+	}
+	w.PushByte(var dst, b',')
+	w.PushUint(var dst, s.fixQuality as I64)
+	w.PushByte(var dst, b',')
+	w.PushFixedDigits(var dst, s.numSats as I64, 2)
+	w.PushByte(var dst, b',')
+	if s.hasHdop {
+		w.PushSignedScaled(var dst, s.hdopMilli, 3, 2)
+	}
+	w.PushByte(var dst, b',')
+	if s.hasAltitude {
+		w.PushSignedScaled(var dst, s.altitudeMm, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'M')
+	w.PushByte(var dst, b',')
+	if s.hasGeoidSep {
+		w.PushSignedScaled(var dst, s.geoidSepMm, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'M')
+	w.PushByte(var dst, b',')
+	if s.hasDgpsAge {
+		w.PushSignedScaled(var dst, s.dgpsAgeMilli, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	if s.hasDgpsStation {
+		w.PushFixedDigits(var dst, s.dgpsStationId as I64, 4)
+	}
+	w.Finalize(var dst)
+}
+
+/// Formats an `RmcSentence` into `dst` with `*HH\r\n`, returning bytes written.
+pub fun FormatRmc(s: RmcSentence, var dst: Array[U8, 128]) -> I64 ! NmeaError {
+	let tb = s.talker.ToBytes()
+	var w = BufWriter{ pos: 0; overflow: false }
+	w.PushByte(var dst, b'$')
+	w.PushByte(var dst, tb[0])
+	w.PushByte(var dst, tb[1])
+	w.PushByte(var dst, b'R')
+	w.PushByte(var dst, b'M')
+	w.PushByte(var dst, b'C')
+	w.PushByte(var dst, b',')
+	w.PushUtcTime(var dst, s.time)
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, if s.active { b'A' } else { b'V' })
+	w.PushByte(var dst, b',')
+	if s.hasPosition {
+		w.PushCoord(var dst, s.latMicroDeg, false)
+		w.PushByte(var dst, b',')
+		w.PushCoord(var dst, s.lonMicroDeg, true)
+	} else {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+	}
+	w.PushByte(var dst, b',')
+	if s.hasSpeed {
+		w.PushSignedScaled(var dst, s.speedMilliKnots, 3, 2)
+	}
+	w.PushByte(var dst, b',')
+	if s.hasCourse {
+		w.PushSignedScaled(var dst, s.courseMilliDeg, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	w.PushUtcDate(var dst, s.date)
+	w.PushByte(var dst, b',')
+	if s.hasMagVar {
+		let absMv = if s.magVarMilliDeg < 0 {
+			-s.magVarMilliDeg
+		} else {
+			s.magVarMilliDeg
+		}
+		w.PushSignedScaled(var dst, absMv, 3, 1)
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, if s.magVarMilliDeg < 0 { b'W' } else { b'E' })
+	} else {
+		w.PushByte(var dst, b',')
+	}
+	if s.modeIndicator != 0u8 {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, s.modeIndicator)
+	}
+	w.Finalize(var dst)
+}
+
+/// Formats a `VtgSentence` into `dst` with `*HH\r\n`, returning bytes written.
+pub fun FormatVtg(s: VtgSentence, var dst: Array[U8, 128]) -> I64 ! NmeaError {
+	let tb = s.talker.ToBytes()
+	var w = BufWriter{ pos: 0; overflow: false }
+	w.PushByte(var dst, b'$')
+	w.PushByte(var dst, tb[0])
+	w.PushByte(var dst, tb[1])
+	w.PushByte(var dst, b'V')
+	w.PushByte(var dst, b'T')
+	w.PushByte(var dst, b'G')
+	w.PushByte(var dst, b',')
+	if s.hasTrueTrack {
+		w.PushSignedScaled(var dst, s.trueTrackMilliDeg, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'T')
+	w.PushByte(var dst, b',')
+	if s.hasMagTrack {
+		w.PushSignedScaled(var dst, s.magTrackMilliDeg, 3, 1)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'M')
+	w.PushByte(var dst, b',')
+	if s.hasSpeedKnots {
+		w.PushSignedScaled(var dst, s.speedMilliKnots, 3, 2)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'N')
+	w.PushByte(var dst, b',')
+	if s.hasSpeedKph {
+		w.PushSignedScaled(var dst, s.speedMilliKph, 3, 2)
+	}
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, b'K')
+	if s.modeIndicator != 0u8 {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, s.modeIndicator)
+	}
+	w.Finalize(var dst)
+}
+
+/// Formats a `GllSentence` into `dst` with `*HH\r\n`, returning bytes written.
+pub fun FormatGll(s: GllSentence, var dst: Array[U8, 128]) -> I64 ! NmeaError {
+	let tb = s.talker.ToBytes()
+	var w = BufWriter{ pos: 0; overflow: false }
+	w.PushByte(var dst, b'$')
+	w.PushByte(var dst, tb[0])
+	w.PushByte(var dst, tb[1])
+	w.PushByte(var dst, b'G')
+	w.PushByte(var dst, b'L')
+	w.PushByte(var dst, b'L')
+	w.PushByte(var dst, b',')
+	if s.hasPosition {
+		w.PushCoord(var dst, s.latMicroDeg, false)
+		w.PushByte(var dst, b',')
+		w.PushCoord(var dst, s.lonMicroDeg, true)
+	} else {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, b',')
+	}
+	w.PushByte(var dst, b',')
+	w.PushUtcTime(var dst, s.time)
+	w.PushByte(var dst, b',')
+	w.PushByte(var dst, if s.active { b'A' } else { b'V' })
+	if s.modeIndicator != 0u8 {
+		w.PushByte(var dst, b',')
+		w.PushByte(var dst, s.modeIndicator)
+	}
+	w.Finalize(var dst)
+}

@@ -1,0 +1,404 @@
+//! Zero-allocation `@NoGC` NMEA 0183 framing, checksum validation, single-pass line splitting,
+//! and byte-by-byte streaming parser.
+
+@file:NoGC
+
+/// Zero-allocation byte-by-byte streaming parser for NMEA 0183 sentences.
+pub struct Nmea0183Parser {
+	maxLen: I64
+	len: I64
+	inSentence: Bool
+	overflowed: Bool
+	invalidByte: Bool
+	buf: Array[U8, 128]
+}
+
+struct SplitMeta {
+	talker: TalkerId
+	count: I64
+}
+
+@Inline
+fun HexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	-1
+}
+
+@Inline
+fun ToHexUpper(nibble: U8) -> U8 {
+	let v = nibble & 0x0Fu8
+	if v < 10u8 {
+		b'0' + v
+	} else {
+		b'A' + (v - 10u8)
+	}
+}
+
+@Inline
+fun IsUpperAlpha(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z'
+}
+
+@Inline
+fun IsUpperAlphaNum(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+}
+
+@Inline
+fun IsDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+/// Computes the NMEA 0183 XOR checksum across all bytes between `$`/`!` and `*`.
+@Inline
+pub fun ComputeXorChecksum(body: Slice[U8]) -> U8 {
+	var acc: U8 = 0u8
+	var i: I64 = 0
+	let n = body.Len()
+	for i < n {
+		acc = acc ^ body[i]
+		i += 1
+	}
+	acc
+}
+
+/// Classifies a 2-byte ASCII talker identifier into `TalkerId`.
+@Inline
+pub fun ParseTalkerId(b0: U8, b1: U8) -> TalkerId {
+	if b0 == b'G' && b1 == b'P' {
+		return .Gp
+	}
+	if b0 == b'G' && b1 == b'N' {
+		return .Gn
+	}
+	if b0 == b'G' && b1 == b'L' {
+		return .Gl
+	}
+	if b0 == b'G' && b1 == b'A' {
+		return .Ga
+	}
+	if (b0 == b'B' && b1 == b'D') || (b0 == b'G' && b1 == b'B') {
+		return .Bd
+	}
+	if b0 == b'A' && b1 == b'I' {
+		return .Ai
+	}
+	.Other
+}
+
+/// Classifies a 3-byte ASCII sentence formatter identifier into `SentenceKind`.
+@Inline
+pub fun ParseSentenceKind(b0: U8, b1: U8, b2: U8) -> SentenceKind {
+	if b0 == b'G' && b1 == b'G' && b2 == b'A' {
+		return .Gga
+	}
+	if b0 == b'R' && b1 == b'M' && b2 == b'C' {
+		return .Rmc
+	}
+	if b0 == b'V' && b1 == b'T' && b2 == b'G' {
+		return .Vtg
+	}
+	if b0 == b'G' && b1 == b'S' && b2 == b'A' {
+		return .Gsa
+	}
+	if b0 == b'G' && b1 == b'S' && b2 == b'V' {
+		return .Gsv
+	}
+	if b0 == b'G' && b1 == b'L' && b2 == b'L' {
+		return .Gll
+	}
+	if b0 == b'V' && b1 == b'D' && b2 == b'M' {
+		return .Vdm
+	}
+	if b0 == b'V' && b1 == b'D' && b2 == b'O' {
+		return .Vdo
+	}
+	.Unknown
+}
+
+/// Validates framing (`$` or `!`), length cap (`<= maxLen`), printable ASCII bytes,
+/// talker/sentence header, and mandatory `*HH` XOR checksum on a single sentence line.
+pub fun ValidateAndParseRawSentence(line: Slice[U8], maxLen: I64) -> RawSentence ! NmeaError {
+	let cap = if maxLen < 16 {
+		16
+	} else if maxLen > NMEA0183_EXT_MAX_LEN {
+		NMEA0183_EXT_MAX_LEN
+	} else {
+		maxLen
+	}
+	let origLen = line.Len()
+	if origLen == 0 {
+		return .Err(MakeNmeaError(.InvalidStart, "empty NMEA 0183 sentence"))
+	}
+	if origLen > cap {
+		return .Err(MakeNmeaError(.SentenceTooLong, "NMEA 0183 sentence exceeds max length cap"))
+	}
+	var end = origLen
+	if end > 0 && line[end - 1] == b'\n' {
+		end -= 1
+	}
+	if end > 0 && line[end - 1] == b'\r' {
+		end -= 1
+	}
+	// Minimum valid sentence: `$TTSSS*HH` = 9 bytes
+	if end < 9 {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence shorter than minimum header and checksum"))
+	}
+	if end > NMEA0183_EXT_MAX_LEN {
+		return .Err(MakeNmeaError(.SentenceTooLong, "NMEA 0183 sentence exceeds 128-byte buffer"))
+	}
+	let startCh = line[0]
+	if startCh != b'$' && startCh != b'!' {
+		return .Err(MakeNmeaError(.InvalidStart, "NMEA 0183 sentence must start with '$' or '!'"))
+	}
+	// Mandatory `*HH` at the end of the line
+	let starIdx = end - 3
+	if line[starIdx] != b'*' {
+		return .Err(MakeNmeaError(.InvalidChecksum, "missing '*HH' checksum delimiter"))
+	}
+	let hi = HexNibble(line[starIdx + 1])
+	let lo = HexNibble(line[starIdx + 2])
+	if hi < 0 || lo < 0 {
+		return .Err(MakeNmeaError(.InvalidChecksum, "invalid hex digits in NMEA checksum"))
+	}
+	let expectedCsum = ((hi << 4) | lo) as U8
+
+	// Validate printable ASCII and forbid embedded start/star delimiters inside body
+	var calc: U8 = 0u8
+	var buf: Array[U8, 128] = Array.Zero()
+	buf[0] = startCh
+	var i: I64 = 1
+	for i < starIdx {
+		let c = line[i]
+		if c < 0x20u8 || c > 0x7Eu8 || c == b'$' || c == b'!' || c == b'*' {
+			return .Err(MakeNmeaError(.InvalidFormat, "illegal byte inside NMEA 0183 sentence body"))
+		}
+		calc = calc ^ c
+		buf[i] = c
+		i += 1
+	}
+	if calc != expectedCsum {
+		return .Err(MakeNmeaError(.InvalidChecksum, "NMEA 0183 XOR checksum mismatch"))
+	}
+	buf[starIdx] = b'*'
+	buf[starIdx + 1] = line[starIdx + 1]
+	buf[starIdx + 2] = line[starIdx + 2]
+
+	// Talker (2 uppercase alpha) + sentence formatter (3 uppercase alnum)
+	let t0 = buf[1]
+	let t1 = buf[2]
+	let s0 = buf[3]
+	let s1 = buf[4]
+	let s2 = buf[5]
+	if !IsUpperAlpha(t0) || !IsUpperAlpha(t1) || !IsUpperAlphaNum(s0) ||
+			!IsUpperAlphaNum(s1) || !IsUpperAlphaNum(s2) {
+		return .Err(MakeNmeaError(.InvalidFormat, "invalid talker or sentence identifier"))
+	}
+	if starIdx > 6 && buf[6] != b',' {
+		return .Err(MakeNmeaError(.InvalidFormat, "expected ',' after 5-character NMEA address field"))
+	}
+	let talker = ParseTalkerId(t0, t1)
+	let kind = ParseSentenceKind(s0, s1, s2)
+	.Ok(RawSentence{
+		isEncapsulated: startCh == b'!'
+		talker: talker
+		talkerBytes: [t0, t1]
+		kind: kind
+		sentenceIdBytes: [s0, s1, s2]
+		len: end
+		bodyEnd: starIdx
+		checksum: expectedCsum
+		buf: buf
+	})
+}
+
+def Nmea0183Parser {
+	/// Creates a streaming parser enforcing the given maximum sentence length (`16..128`).
+	pub fun New(maxLen: I64) -> Nmea0183Parser {
+		let cap = if maxLen < 16 {
+			16
+		} else if maxLen > NMEA0183_EXT_MAX_LEN {
+			NMEA0183_EXT_MAX_LEN
+		} else {
+			maxLen
+		}
+		Nmea0183Parser{
+			maxLen: cap
+			len: 0
+			inSentence: false
+			overflowed: false
+			invalidByte: false
+			buf: Array.Zero()
+		}
+	}
+
+	/// Creates a streaming parser with the standard NMEA 0183 82-byte cap.
+	pub fun Default() -> Nmea0183Parser {
+		Nmea0183Parser.New(NMEA0183_STD_MAX_LEN)
+	}
+
+	/// Creates a streaming parser with the extended 128-byte cap.
+	pub fun Extended() -> Nmea0183Parser {
+		Nmea0183Parser.New(NMEA0183_EXT_MAX_LEN)
+	}
+
+	/// Resets parser state, discarding any partial sentence.
+	pub fun Reset(var self) {
+		self.len = 0
+		self.inSentence = false
+		self.overflowed = false
+		self.invalidByte = false
+	}
+
+	/// Feeds one byte from a serial stream. Returns `.Ok(.Some(raw))` when a complete
+	/// checksum-verified sentence terminates on `\r` or `\n`, `.Ok(.None)` while buffering,
+	/// or `.Err(...)` on framing/length/checksum failure.
+	pub fun FeedByte(var self, b: U8) -> Option[RawSentence] ! NmeaError {
+		if b == b'$' || b == b'!' {
+			self.inSentence = true
+			self.overflowed = false
+			self.invalidByte = false
+			self.len = 1
+			self.buf[0] = b
+			return .Ok(.None)
+		}
+		if !self.inSentence {
+			return .Ok(.None)
+		}
+		if b == b'\r' || b == b'\n' {
+			let curLen = self.len
+			let wasOverflow = self.overflowed
+			let wasInvalid = self.invalidByte
+			self.inSentence = false
+			self.overflowed = false
+			self.invalidByte = false
+			self.len = 0
+			if wasOverflow {
+				return .Err(MakeNmeaError(.SentenceTooLong, "streamed NMEA 0183 sentence exceeded max length"))
+			}
+			if wasInvalid {
+				return .Err(MakeNmeaError(.InvalidFormat, "illegal control byte in streamed NMEA 0183 sentence"))
+			}
+			if curLen == 0 {
+				return .Ok(.None)
+			}
+			return match ValidateAndParseRawSentence(self.buf.AsSlice()[0..curLen], self.maxLen) {
+				.Ok(raw) => .Ok(.Some(raw))
+				.Err(e) => .Err(e)
+			}
+		}
+		if b < 0x20u8 || b > 0x7Eu8 {
+			self.invalidByte = true
+			return .Ok(.None)
+		}
+		// Reserve 2 bytes for optional `\r\n` if cap == 82? Standard 82 includes CR+LF,
+		// so body+header+*HH can be up to maxLen bytes (when line has no CR+LF) or maxLen-2 with CR+LF.
+		if self.len >= self.maxLen {
+			self.overflowed = true
+			return .Ok(.None)
+		}
+		self.buf[self.len] = b
+		self.len += 1
+		.Ok(.None)
+	}
+}
+
+/// Single-pass framing, checksum, and comma-span splitter directly on `line` without copying into `RawSentence`.
+@Inline
+fun ValidateAndSplitLine(
+	line: Slice[U8],
+	maxLen: I64,
+	expectedKind: SentenceKind,
+	var starts: Array[I64, 24],
+	var ends: Array[I64, 24],
+) -> SplitMeta ! NmeaError {
+	let origLen = line.Len()
+	if origLen == 0 {
+		return .Err(MakeNmeaError(.InvalidStart, "empty NMEA 0183 sentence"))
+	}
+	if origLen > maxLen {
+		return .Err(MakeNmeaError(.SentenceTooLong, "NMEA 0183 sentence exceeds max length cap"))
+	}
+	var end = origLen
+	if end > 0 && line[end - 1] == b'\n' {
+		end -= 1
+	}
+	if end > 0 && line[end - 1] == b'\r' {
+		end -= 1
+	}
+	if end < 9 {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence shorter than minimum header and checksum"))
+	}
+	let startCh = line[0]
+	if startCh != b'$' && startCh != b'!' {
+		return .Err(MakeNmeaError(.InvalidStart, "NMEA 0183 sentence must start with '$' or '!'"))
+	}
+	let starIdx = end - 3
+	if line[starIdx] != b'*' {
+		return .Err(MakeNmeaError(.InvalidChecksum, "missing '*HH' checksum delimiter"))
+	}
+	let hi = HexNibble(line[starIdx + 1])
+	let lo = HexNibble(line[starIdx + 2])
+	if hi < 0 || lo < 0 {
+		return .Err(MakeNmeaError(.InvalidChecksum, "invalid hex digits in NMEA checksum"))
+	}
+	let expectedCsum = ((hi << 4) | lo) as U8
+
+	// Single pass: printable ASCII check + XOR checksum + comma field splitting.
+	var calc: U8 = 0u8
+	var count: I64 = 0
+	var fieldStart: I64 = 1
+	var i: I64 = 1
+	for i < starIdx {
+		let c = line[i]
+		if c < 0x20u8 || c > 0x7Eu8 || c == b'$' || c == b'!' || c == b'*' {
+			return .Err(MakeNmeaError(.InvalidFormat, "illegal byte inside NMEA 0183 sentence body"))
+		}
+		calc = calc ^ c
+		if c == b',' {
+			if count >= NMEA0183_MAX_FIELDS {
+				return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+			}
+			starts[count] = fieldStart
+			ends[count] = i
+			count += 1
+			fieldStart = i + 1
+		}
+		i += 1
+	}
+	if calc != expectedCsum {
+		return .Err(MakeNmeaError(.InvalidChecksum, "NMEA 0183 XOR checksum mismatch"))
+	}
+	if count >= NMEA0183_MAX_FIELDS {
+		return .Err(MakeNmeaError(.InvalidFormat, "NMEA 0183 sentence exceeds maximum field count"))
+	}
+	starts[count] = fieldStart
+	ends[count] = starIdx
+	count += 1
+
+	let t0 = line[1]
+	let t1 = line[2]
+	let s0 = line[3]
+	let s1 = line[4]
+	let s2 = line[5]
+	if !IsUpperAlpha(t0) || !IsUpperAlpha(t1) || !IsUpperAlphaNum(s0) ||
+			!IsUpperAlphaNum(s1) || !IsUpperAlphaNum(s2) {
+		return .Err(MakeNmeaError(.InvalidFormat, "invalid talker or sentence identifier"))
+	}
+	if starIdx > 6 && line[6] != b',' {
+		return .Err(MakeNmeaError(.InvalidFormat, "expected ',' after 5-character NMEA address field"))
+	}
+	let kind = ParseSentenceKind(s0, s1, s2)
+	if startCh != b'$' || kind != expectedKind {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "unexpected NMEA 0183 sentence kind"))
+	}
+	.Ok(SplitMeta{ talker: ParseTalkerId(t0, t1); count: count })
+}

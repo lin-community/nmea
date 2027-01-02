@@ -1,6 +1,6 @@
 [package]
 name = "nmea"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal NMEA 0183 streaming parser/formatter and NMEA 2000 (ISO 11783 / J1939) PGN & Fast-Packet codec over can."

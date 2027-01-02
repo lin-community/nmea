@@ -1,0 +1,315 @@
+//! Zero-allocation `@NoGC` NMEA 0183 constants, talker/sentence identifiers, and typed sentence structs.
+
+@file:NoGC
+
+/// Standard NMEA 0183 maximum sentence length in bytes (including `$` and trailing `\r\n`).
+pub const NMEA0183_STD_MAX_LEN: I64 = 82
+/// Extended NMEA 0183 maximum sentence length in bytes (for long GNSS / AIS sentences).
+pub const NMEA0183_EXT_MAX_LEN: I64 = 128
+/// Maximum comma-separated fields tracked in a single NMEA 0183 sentence.
+pub const NMEA0183_MAX_FIELDS: I64 = 24
+/// Maximum armored payload bytes in an AIS `!AIVDM`/`!AIVDO` fragment.
+pub const AIS_MAX_PAYLOAD_LEN: I64 = 82
+
+/// Recognized NMEA 0183 two-character talker identifiers.
+pub enum TalkerId {
+	/// GPS (`GP`).
+	Gp
+	/// Combined GNSS (`GN`).
+	Gn
+	/// GLONASS (`GL`).
+	Gl
+	/// Galileo (`GA`).
+	Ga
+	/// BeiDou (`BD` / `GB`).
+	Bd
+	/// Mobile AIS station (`AI`).
+	Ai
+	/// Any other valid two-letter ASCII talker identifier.
+	Other
+}
+
+def TalkerId: Eq {
+	pub fun Eq(self, other: TalkerId) -> Bool {
+		match self {
+			.Gp => match other {
+				.Gp => true
+				_ => false
+			}
+			.Gn => match other {
+				.Gn => true
+				_ => false
+			}
+			.Gl => match other {
+				.Gl => true
+				_ => false
+			}
+			.Ga => match other {
+				.Ga => true
+				_ => false
+			}
+			.Bd => match other {
+				.Bd => true
+				_ => false
+			}
+			.Ai => match other {
+				.Ai => true
+				_ => false
+			}
+			.Other => match other {
+				.Other => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical two-byte ASCII talker code for this identifier.
+	pub fun ToBytes(self) -> Array[U8, 2] {
+		match self {
+			.Gp => [b'G', b'P']
+			.Gn => [b'G', b'N']
+			.Gl => [b'G', b'L']
+			.Ga => [b'G', b'A']
+			.Bd => [b'B', b'D']
+			.Ai => [b'A', b'I']
+			.Other => [b'G', b'N']
+		}
+	}
+}
+
+/// Recognized NMEA 0183 three-character sentence identifiers.
+pub enum SentenceKind {
+	Gga
+	Rmc
+	Vtg
+	Gsa
+	Gsv
+	Gll
+	Vdm
+	Vdo
+	Unknown
+}
+
+def SentenceKind: Eq {
+	pub fun Eq(self, other: SentenceKind) -> Bool {
+		match self {
+			.Gga => match other {
+				.Gga => true
+				_ => false
+			}
+			.Rmc => match other {
+				.Rmc => true
+				_ => false
+			}
+			.Vtg => match other {
+				.Vtg => true
+				_ => false
+			}
+			.Gsa => match other {
+				.Gsa => true
+				_ => false
+			}
+			.Gsv => match other {
+				.Gsv => true
+				_ => false
+			}
+			.Gll => match other {
+				.Gll => true
+				_ => false
+			}
+			.Vdm => match other {
+				.Vdm => true
+				_ => false
+			}
+			.Vdo => match other {
+				.Vdo => true
+				_ => false
+			}
+			.Unknown => match other {
+				.Unknown => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// UTC time parsed from an NMEA 0183 `HHMMSS[.sss]` field.
+pub struct UtcTime {
+	pub valid: Bool = false
+	pub hour: U8 = 0u8
+	pub minute: U8 = 0u8
+	pub second: U8 = 0u8
+	pub millis: U16 = 0u16
+}
+
+/// UTC calendar date parsed from an NMEA 0183 `DDMMYY` field.
+pub struct UtcDate {
+	pub valid: Bool = false
+	pub year: U16 = 0u16
+	pub month: U8 = 0u8
+	pub day: U8 = 0u8
+}
+
+/// Validated raw NMEA 0183 sentence stored in a fixed stack buffer.
+pub struct RawSentence {
+	pub isEncapsulated: Bool = false
+	pub talker: TalkerId = .Other
+	pub talkerBytes: Array[U8, 2] = [0u8, 0u8]
+	pub kind: SentenceKind = .Unknown
+	pub sentenceIdBytes: Array[U8, 3] = [0u8, 0u8, 0u8]
+	/// Byte length of the stored sentence without trailing CR/LF.
+	pub len: I64 = 0
+	/// Exclusive end index of the checksummed body (index of `*`).
+	pub bodyEnd: I64 = 0
+	pub checksum: U8 = 0u8
+	pub buf: Array[U8, 128] = Array.Zero()
+}
+
+/// Parsed `$xxGGA` Global Positioning System Fix Data sentence (fixed-point integer units).
+pub struct GgaSentence {
+	pub talker: TalkerId = .Gp
+	pub time: UtcTime = UtcTime{}
+	pub hasPosition: Bool = false
+	/// Latitude in signed microdegrees (`1e-6` deg, North positive, South negative).
+	pub latMicroDeg: I64 = 0
+	/// Longitude in signed microdegrees (`1e-6` deg, East positive, West negative).
+	pub lonMicroDeg: I64 = 0
+	/// Fix quality (`0`=invalid, `1`=GPS, `2`=DGPS, `4`=RTK fixed, `5`=RTK float, etc.).
+	pub fixQuality: U8 = 0u8
+	pub numSats: U8 = 0u8
+	pub hasHdop: Bool = false
+	/// Horizontal dilution of precision in thousandths (`1.25` -> `1250`).
+	pub hdopMilli: I64 = 0
+	pub hasAltitude: Bool = false
+	/// Mean sea level altitude in millimeters (`1e-3` m).
+	pub altitudeMm: I64 = 0
+	pub hasGeoidSep: Bool = false
+	/// Geoidal separation in millimeters (`1e-3` m).
+	pub geoidSepMm: I64 = 0
+	pub hasDgpsAge: Bool = false
+	/// Age of differential GPS data in milliseconds.
+	pub dgpsAgeMilli: I64 = 0
+	pub hasDgpsStation: Bool = false
+	pub dgpsStationId: U16 = 0u16
+}
+
+/// Parsed `$xxRMC` Recommended Minimum Navigation Information sentence.
+pub struct RmcSentence {
+	pub talker: TalkerId = .Gp
+	pub time: UtcTime = UtcTime{}
+	/// `true` for active fix (`A`), `false` for void (`V`).
+	pub active: Bool = false
+	pub hasPosition: Bool = false
+	pub latMicroDeg: I64 = 0
+	pub lonMicroDeg: I64 = 0
+	pub hasSpeed: Bool = false
+	/// Speed over ground in milli-knots (`1e-3` kn).
+	pub speedMilliKnots: I64 = 0
+	pub hasCourse: Bool = false
+	/// Track angle true in milli-degrees (`1e-3` deg).
+	pub courseMilliDeg: I64 = 0
+	pub date: UtcDate = UtcDate{}
+	pub hasMagVar: Bool = false
+	/// Magnetic variation in signed milli-degrees (East positive, West negative).
+	pub magVarMilliDeg: I64 = 0
+	/// Optional NMEA 2.3+ mode indicator byte (`A`, `D`, `E`, `N`, `S`, or `0`).
+	pub modeIndicator: U8 = 0u8
+}
+
+/// Parsed `$xxVTG` Track Made Good and Ground Speed sentence.
+pub struct VtgSentence {
+	pub talker: TalkerId = .Gp
+	pub hasTrueTrack: Bool = false
+	/// True track in milli-degrees.
+	pub trueTrackMilliDeg: I64 = 0
+	pub hasMagTrack: Bool = false
+	/// Magnetic track in milli-degrees.
+	pub magTrackMilliDeg: I64 = 0
+	pub hasSpeedKnots: Bool = false
+	/// Speed in milli-knots.
+	pub speedMilliKnots: I64 = 0
+	pub hasSpeedKph: Bool = false
+	/// Speed in milli-km/h.
+	pub speedMilliKph: I64 = 0
+	pub modeIndicator: U8 = 0u8
+}
+
+/// Parsed `$xxGSA` GNSS DOP and Active Satellites sentence.
+pub struct GsaSentence {
+	pub talker: TalkerId = .Gp
+	/// Selection mode: `b'M'` (manual) or `b'A'` (automatic).
+	pub opMode: U8 = b'A'
+	/// Fix type: `1`=no fix, `2`=2D, `3`=3D.
+	pub fixType: U8 = 1u8
+	pub prnCount: U8 = 0u8
+	pub prns: Array[U16, 12] = Array.Zero()
+	pub hasPdop: Bool = false
+	pub pdopMilli: I64 = 0
+	pub hasHdop: Bool = false
+	pub hdopMilli: I64 = 0
+	pub hasVdop: Bool = false
+	pub vdopMilli: I64 = 0
+	pub hasSystemId: Bool = false
+	pub systemId: U8 = 0u8
+}
+
+/// Satellite entry inside a `$xxGSV` sentence.
+pub struct GsvSatInfo {
+	pub prn: U16 = 0u16
+	pub hasElevation: Bool = false
+	pub elevationDeg: I16 = 0i16
+	pub hasAzimuth: Bool = false
+	pub azimuthDeg: U16 = 0u16
+	pub hasSnr: Bool = false
+	pub snrDb: U8 = 0u8
+}
+
+/// Parsed `$xxGSV` GNSS Satellites in View sentence.
+pub struct GsvSentence {
+	pub talker: TalkerId = .Gp
+	pub totalSentences: U8 = 0u8
+	pub sentenceNum: U8 = 0u8
+	pub totalSats: U8 = 0u8
+	pub satCount: U8 = 0u8
+	pub sats: Array[GsvSatInfo, 4] = [GsvSatInfo{}, GsvSatInfo{}, GsvSatInfo{}, GsvSatInfo{}]
+	pub hasSignalId: Bool = false
+	pub signalId: U8 = 0u8
+}
+
+/// Parsed `$xxGLL` Geographic Position Latitude/Longitude sentence.
+pub struct GllSentence {
+	pub talker: TalkerId = .Gp
+	pub hasPosition: Bool = false
+	pub latMicroDeg: I64 = 0
+	pub lonMicroDeg: I64 = 0
+	pub time: UtcTime = UtcTime{}
+	pub active: Bool = false
+	pub modeIndicator: U8 = 0u8
+}
+
+/// Parsed `!AIVDM` / `!AIVDO` AIS encapsulation framing header and validated 6-bit armored payload.
+pub struct AisVdmHeader {
+	pub talker: TalkerId = .Ai
+	pub isOwnShip: Bool = false
+	pub fragmentCount: U8 = 0u8
+	pub fragmentNumber: U8 = 0u8
+	pub hasSeqId: Bool = false
+	pub seqId: U8 = 0u8
+	/// Radio channel byte (`b'A'`, `b'B'`, `b'1'`, `b'2'`, or `0` if omitted).
+	pub channel: U8 = 0u8
+	pub payloadLen: U8 = 0u8
+	pub payload: Array[U8, 82] = Array.Zero()
+	/// Number of padding fill bits (`0..5`).
+	pub fillBits: U8 = 0u8
+}
+
+/// Tagged union of all typed NMEA 0183 sentences supported by `ParseSentence`.
+pub enum ParsedSentence {
+	Gga(GgaSentence)
+	Rmc(RmcSentence)
+	Vtg(VtgSentence)
+	Gsa(GsaSentence)
+	Gsv(GsvSentence)
+	Gll(GllSentence)
+	AisVdm(AisVdmHeader)
+}

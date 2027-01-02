@@ -1,0 +1,354 @@
+//! Zero-allocation `@NoGC` NMEA 0183 core navigation sentence decoders (`GGA`, `RMC`, `VTG`).
+
+@file:NoGC
+
+@Inline
+fun ParseGgaFields(
+	buf: Slice[U8],
+	talker: TalkerId,
+	starts: Slice[I64],
+	ends: Slice[I64],
+	count: I64,
+) -> GgaSentence ! NmeaError {
+	if count < 15 {
+		return .Err(MakeNmeaError(.InvalidFormat, "GGA sentence requires 15 comma-separated fields"))
+	}
+	let time = match ParseUtcTime(buf[starts[1]..ends[1]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let latF = buf[starts[2]..ends[2]]
+	let latH = buf[starts[3]..ends[3]]
+	let lonF = buf[starts[4]..ends[4]]
+	let lonH = buf[starts[5]..ends[5]]
+	var hasPos = false
+	var latMicro: I64 = 0
+	var lonMicro: I64 = 0
+	if latF.Len() > 0 || lonF.Len() > 0 {
+		latMicro = match ParseCoordMicroDeg(latF, latH, false) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		lonMicro = match ParseCoordMicroDeg(lonF, lonH, true) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasPos = true
+	}
+	let qualF = buf[starts[6]..ends[6]]
+	var fixQual: U8 = 0u8
+	if qualF.Len() > 0 {
+		let q = match ParseUintI64(qualF) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if q > 8 {
+			return .Err(MakeNmeaError(.OutOfRange, "GGA fix quality out of range 0..8"))
+		}
+		fixQual = q as U8
+	}
+	let satsF = buf[starts[7]..ends[7]]
+	var numSats: U8 = 0u8
+	if satsF.Len() > 0 {
+		let ns = match ParseUintI64(satsF) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if ns > 99 {
+			return .Err(MakeNmeaError(.OutOfRange, "GGA satellite count out of range"))
+		}
+		numSats = ns as U8
+	}
+	let hdopF = buf[starts[8]..ends[8]]
+	var hasHdop = false
+	var hdopMilli: I64 = 0
+	if hdopF.Len() > 0 {
+		hdopMilli = match ParseSignedScaled(hdopF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasHdop = true
+	}
+	let altF = buf[starts[9]..ends[9]]
+	var hasAlt = false
+	var altMm: I64 = 0
+	if altF.Len() > 0 {
+		altMm = match ParseSignedScaled(altF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasAlt = true
+	}
+	let geoidF = buf[starts[11]..ends[11]]
+	var hasGeoid = false
+	var geoidMm: I64 = 0
+	if geoidF.Len() > 0 {
+		geoidMm = match ParseSignedScaled(geoidF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasGeoid = true
+	}
+	let ageF = buf[starts[13]..ends[13]]
+	var hasAge = false
+	var ageMilli: I64 = 0
+	if ageF.Len() > 0 {
+		ageMilli = match ParseSignedScaled(ageF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasAge = true
+	}
+	let stnF = buf[starts[14]..ends[14]]
+	var hasStn = false
+	var stnId: U16 = 0u16
+	if stnF.Len() > 0 {
+		let sid = match ParseUintI64(stnF) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if sid > 1023 {
+			return .Err(MakeNmeaError(.OutOfRange, "GGA DGPS station ID out of range 0..1023"))
+		}
+		stnId = sid as U16
+		hasStn = true
+	}
+	.Ok(GgaSentence{
+		talker: talker
+		time: time
+		hasPosition: hasPos
+		latMicroDeg: latMicro
+		lonMicroDeg: lonMicro
+		fixQuality: fixQual
+		numSats: numSats
+		hasHdop: hasHdop
+		hdopMilli: hdopMilli
+		hasAltitude: hasAlt
+		altitudeMm: altMm
+		hasGeoidSep: hasGeoid
+		geoidSepMm: geoidMm
+		hasDgpsAge: hasAge
+		dgpsAgeMilli: ageMilli
+		hasDgpsStation: hasStn
+		dgpsStationId: stnId
+	})
+}
+
+/// Parses a validated `RawSentence` as a `$xxGGA` fix sentence.
+pub fun ParseGgaRaw(raw: RawSentence) -> GgaSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Gga {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGGA sentence"))
+	}
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let buf = raw.buf.AsSlice()
+	let cnt = match SplitFieldsInto(buf, raw.bodyEnd, var starts, var ends) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	ParseGgaFields(buf, raw.talker, starts.AsSlice(), ends.AsSlice(), cnt)
+}
+
+/// Validates and parses a `$xxGGA` sentence directly from raw bytes (zero allocation, single pass).
+pub fun ParseGga(line: Slice[U8]) -> GgaSentence ! NmeaError {
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let meta = match ValidateAndSplitLine(line, NMEA0183_EXT_MAX_LEN, .Gga, var starts, var ends) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseGgaFields(line, meta.talker, starts.AsSlice(), ends.AsSlice(), meta.count)
+}
+
+@Inline
+fun ParseRmcFields(
+	buf: Slice[U8],
+	talker: TalkerId,
+	starts: Slice[I64],
+	ends: Slice[I64],
+	count: I64,
+) -> RmcSentence ! NmeaError {
+	if count < 12 {
+		return .Err(MakeNmeaError(.InvalidFormat, "RMC sentence requires at least 12 fields"))
+	}
+	let time = match ParseUtcTime(buf[starts[1]..ends[1]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let statusF = buf[starts[2]..ends[2]]
+	if statusF.Len() != 1 || (statusF[0] != b'A' && statusF[0] != b'V') {
+		return .Err(MakeNmeaError(.InvalidField, "RMC status must be 'A' or 'V'"))
+	}
+	let active = statusF[0] == b'A'
+	let latF = buf[starts[3]..ends[3]]
+	let latH = buf[starts[4]..ends[4]]
+	let lonF = buf[starts[5]..ends[5]]
+	let lonH = buf[starts[6]..ends[6]]
+	var hasPos = false
+	var latMicro: I64 = 0
+	var lonMicro: I64 = 0
+	if latF.Len() > 0 || lonF.Len() > 0 {
+		latMicro = match ParseCoordMicroDeg(latF, latH, false) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		lonMicro = match ParseCoordMicroDeg(lonF, lonH, true) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasPos = true
+	}
+	let spdF = buf[starts[7]..ends[7]]
+	var hasSpd = false
+	var spdMk: I64 = 0
+	if spdF.Len() > 0 {
+		spdMk = match ParseSignedScaled(spdF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasSpd = true
+	}
+	let crsF = buf[starts[8]..ends[8]]
+	var hasCrs = false
+	var crsMd: I64 = 0
+	if crsF.Len() > 0 {
+		crsMd = match ParseSignedScaled(crsF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasCrs = true
+	}
+	let date = match ParseUtcDate(buf[starts[9]..ends[9]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let mvF = buf[starts[10]..ends[10]]
+	let mvH = buf[starts[11]..ends[11]]
+	var hasMv = false
+	var mvMd: I64 = 0
+	if mvF.Len() > 0 {
+		mvMd = match ParseSignedScaled(mvF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if mvH.Len() == 1 && mvH[0] == b'W' {
+			mvMd = -mvMd
+		} else if mvH.Len() != 1 || mvH[0] != b'E' {
+			return .Err(MakeNmeaError(.InvalidField, "RMC magnetic variation direction must be 'E' or 'W'"))
+		}
+		hasMv = true
+	}
+	var modeInd: U8 = 0u8
+	if count >= 13 {
+		let mF = buf[starts[12]..ends[12]]
+		if mF.Len() == 1 {
+			modeInd = mF[0]
+		}
+	}
+	.Ok(RmcSentence{
+		talker: talker
+		time: time
+		active: active
+		hasPosition: hasPos
+		latMicroDeg: latMicro
+		lonMicroDeg: lonMicro
+		hasSpeed: hasSpd
+		speedMilliKnots: spdMk
+		hasCourse: hasCrs
+		courseMilliDeg: crsMd
+		date: date
+		hasMagVar: hasMv
+		magVarMilliDeg: mvMd
+		modeIndicator: modeInd
+	})
+}
+
+/// Parses a validated `RawSentence` as a `$xxRMC` sentence.
+pub fun ParseRmcRaw(raw: RawSentence) -> RmcSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Rmc {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxRMC sentence"))
+	}
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let buf = raw.buf.AsSlice()
+	let cnt = match SplitFieldsInto(buf, raw.bodyEnd, var starts, var ends) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	ParseRmcFields(buf, raw.talker, starts.AsSlice(), ends.AsSlice(), cnt)
+}
+
+/// Validates and parses a `$xxRMC` sentence directly from raw bytes (zero allocation, single pass).
+pub fun ParseRmc(line: Slice[U8]) -> RmcSentence ! NmeaError {
+	var starts: Array[I64, 24] = Array.Zero()
+	var ends: Array[I64, 24] = Array.Zero()
+	let meta = match ValidateAndSplitLine(line, NMEA0183_EXT_MAX_LEN, .Rmc, var starts, var ends) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseRmcFields(line, meta.talker, starts.AsSlice(), ends.AsSlice(), meta.count)
+}
+
+/// Parses a validated `RawSentence` as a `$xxVTG` sentence.
+pub fun ParseVtgRaw(raw: RawSentence) -> VtgSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Vtg {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxVTG sentence"))
+	}
+	let sp = match SplitFields(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if sp.count < 9 {
+		return .Err(MakeNmeaError(.InvalidFormat, "VTG sentence requires at least 9 fields"))
+	}
+	let buf = raw.buf.AsSlice()
+	var out = VtgSentence{ talker: raw.talker }
+	let ttF = buf[sp.starts[1]..sp.ends[1]]
+	if ttF.Len() > 0 {
+		out.trueTrackMilliDeg = match ParseSignedScaled(ttF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasTrueTrack = true
+	}
+	let mtF = buf[sp.starts[3]..sp.ends[3]]
+	if mtF.Len() > 0 {
+		out.magTrackMilliDeg = match ParseSignedScaled(mtF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasMagTrack = true
+	}
+	let knF = buf[sp.starts[5]..sp.ends[5]]
+	if knF.Len() > 0 {
+		out.speedMilliKnots = match ParseSignedScaled(knF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasSpeedKnots = true
+	}
+	let kmF = buf[sp.starts[7]..sp.ends[7]]
+	if kmF.Len() > 0 {
+		out.speedMilliKph = match ParseSignedScaled(kmF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasSpeedKph = true
+	}
+	if sp.count >= 10 {
+		let mF = buf[sp.starts[9]..sp.ends[9]]
+		if mF.Len() == 1 {
+			out.modeIndicator = mF[0]
+		}
+	}
+	.Ok(out)
+}
+
+/// Validates and parses a `$xxVTG` sentence directly from raw bytes.
+pub fun ParseVtg(line: Slice[U8]) -> VtgSentence ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseVtgRaw(raw)
+}

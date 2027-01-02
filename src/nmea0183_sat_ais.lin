@@ -1,0 +1,430 @@
+//! Zero-allocation `@NoGC` NMEA 0183 satellite (`GSA`, `GSV`), geographic (`GLL`),
+//! AIS encapsulation (`!AIVDM` / `!AIVDO`) decoders, and unified sentence dispatch.
+
+@file:NoGC
+
+/// Parses a validated `RawSentence` as a `$xxGSA` sentence.
+pub fun ParseGsaRaw(raw: RawSentence) -> GsaSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Gsa {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGSA sentence"))
+	}
+	let sp = match SplitFields(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if sp.count < 18 {
+		return .Err(MakeNmeaError(.InvalidFormat, "GSA sentence requires at least 18 fields"))
+	}
+	let buf = raw.buf.AsSlice()
+	var out = GsaSentence{ talker: raw.talker }
+	let modeF = buf[sp.starts[1]..sp.ends[1]]
+	if modeF.Len() != 1 || (modeF[0] != b'A' && modeF[0] != b'M') {
+		return .Err(MakeNmeaError(.InvalidField, "GSA mode must be 'A' or 'M'"))
+	}
+	out.opMode = modeF[0]
+	let fixF = buf[sp.starts[2]..sp.ends[2]]
+	let fixV = match ParseUintI64(fixF) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if fixV < 1 || fixV > 3 {
+		return .Err(MakeNmeaError(.OutOfRange, "GSA fix type must be 1, 2, or 3"))
+	}
+	out.fixType = fixV as U8
+
+	var slot: I64 = 0
+	for slot < 12 {
+		let fIdx = 3 + slot
+		let prnF = buf[sp.starts[fIdx]..sp.ends[fIdx]]
+		if prnF.Len() > 0 {
+			let prn = match ParseUintI64(prnF) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			if prn > 999 {
+				return .Err(MakeNmeaError(.OutOfRange, "GSA PRN out of range"))
+			}
+			out.prns[out.prnCount as I64] = prn as U16
+			out.prnCount += 1u8
+		}
+		slot += 1
+	}
+	let pdopF = buf[sp.starts[15]..sp.ends[15]]
+	if pdopF.Len() > 0 {
+		out.pdopMilli = match ParseSignedScaled(pdopF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasPdop = true
+	}
+	let hdopF = buf[sp.starts[16]..sp.ends[16]]
+	if hdopF.Len() > 0 {
+		out.hdopMilli = match ParseSignedScaled(hdopF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasHdop = true
+	}
+	let vdopF = buf[sp.starts[17]..sp.ends[17]]
+	if vdopF.Len() > 0 {
+		out.vdopMilli = match ParseSignedScaled(vdopF, 3) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		out.hasVdop = true
+	}
+	if sp.count >= 19 {
+		let sysF = buf[sp.starts[18]..sp.ends[18]]
+		if sysF.Len() > 0 {
+			let sys = match ParseUintI64(sysF) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			if sys > 15 {
+				return .Err(MakeNmeaError(.OutOfRange, "GSA GNSS system ID out of range"))
+			}
+			out.systemId = sys as U8
+			out.hasSystemId = true
+		}
+	}
+	.Ok(out)
+}
+
+/// Validates and parses a `$xxGSA` sentence directly from raw bytes.
+pub fun ParseGsa(line: Slice[U8]) -> GsaSentence ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseGsaRaw(raw)
+}
+
+/// Parses a validated `RawSentence` as a `$xxGSV` sentence.
+pub fun ParseGsvRaw(raw: RawSentence) -> GsvSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Gsv {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGSV sentence"))
+	}
+	let sp = match SplitFields(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if sp.count < 4 {
+		return .Err(MakeNmeaError(.InvalidFormat, "GSV sentence requires at least 4 header fields"))
+	}
+	let buf = raw.buf.AsSlice()
+	let totalMsg = match ParseUintI64(buf[sp.starts[1]..sp.ends[1]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let msgNum = match ParseUintI64(buf[sp.starts[2]..sp.ends[2]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let totalSats = match ParseUintI64(buf[sp.starts[3]..sp.ends[3]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if totalMsg < 1 || totalMsg > 9 || msgNum < 1 || msgNum > totalMsg || totalSats > 99 {
+		return .Err(MakeNmeaError(.OutOfRange, "GSV message or satellite count out of range"))
+	}
+	var out = GsvSentence{
+		talker: raw.talker
+		totalSentences: totalMsg as U8
+		sentenceNum: msgNum as U8
+		totalSats: totalSats as U8
+	}
+	let remFields = sp.count - 4
+	let satGroups = remFields / 4
+	let hasTrailingSig = remFields % 4 == 1
+	if remFields % 4 != 0 && !hasTrailingSig {
+		return .Err(MakeNmeaError(.InvalidFormat, "GSV satellite fields must appear in groups of 4"))
+	}
+	if satGroups > 4 {
+		return .Err(MakeNmeaError(.InvalidFormat, "GSV contains more than 4 satellite entries"))
+	}
+	var g: I64 = 0
+	for g < satGroups {
+		let base = 4 + g * 4
+		let prnF = buf[sp.starts[base]..sp.ends[base]]
+		if prnF.Len() > 0 {
+			let prn = match ParseUintI64(prnF) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			var info = GsvSatInfo{ prn: prn as U16 }
+			let elF = buf[sp.starts[base + 1]..sp.ends[base + 1]]
+			if elF.Len() > 0 {
+				let el = match ParseSignedScaled(elF, 0) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				if el < -90 || el > 90 {
+					return .Err(MakeNmeaError(.OutOfRange, "GSV elevation out of range -90..90"))
+				}
+				info.elevationDeg = el as I16
+				info.hasElevation = true
+			}
+			let azF = buf[sp.starts[base + 2]..sp.ends[base + 2]]
+			if azF.Len() > 0 {
+				let az = match ParseUintI64(azF) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				if az > 360 {
+					return .Err(MakeNmeaError(.OutOfRange, "GSV azimuth out of range 0..360"))
+				}
+				info.azimuthDeg = az as U16
+				info.hasAzimuth = true
+			}
+			let snrF = buf[sp.starts[base + 3]..sp.ends[base + 3]]
+			if snrF.Len() > 0 {
+				let snr = match ParseUintI64(snrF) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				if snr > 99 {
+					return .Err(MakeNmeaError(.OutOfRange, "GSV SNR out of range 0..99"))
+				}
+				info.snrDb = snr as U8
+				info.hasSnr = true
+			}
+			out.sats[out.satCount as I64] = info
+			out.satCount += 1u8
+		}
+		g += 1
+	}
+	if hasTrailingSig {
+		let lastIdx = sp.count - 1
+		let sigF = buf[sp.starts[lastIdx]..sp.ends[lastIdx]]
+		if sigF.Len() == 1 {
+			let nib = HexNibble(sigF[0])
+			if nib < 0 {
+				return .Err(MakeNmeaError(.InvalidField, "invalid GSV NMEA 4.11 signal ID"))
+			}
+			out.signalId = nib as U8
+			out.hasSignalId = true
+		}
+	}
+	.Ok(out)
+}
+
+/// Validates and parses a `$xxGSV` sentence directly from raw bytes.
+pub fun ParseGsv(line: Slice[U8]) -> GsvSentence ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseGsvRaw(raw)
+}
+
+/// Parses a validated `RawSentence` as a `$xxGLL` sentence.
+pub fun ParseGllRaw(raw: RawSentence) -> GllSentence ! NmeaError {
+	if raw.isEncapsulated || raw.kind != .Gll {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected $xxGLL sentence"))
+	}
+	let sp = match SplitFields(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if sp.count < 7 {
+		return .Err(MakeNmeaError(.InvalidFormat, "GLL sentence requires at least 7 fields"))
+	}
+	let buf = raw.buf.AsSlice()
+	let latF = buf[sp.starts[1]..sp.ends[1]]
+	let latH = buf[sp.starts[2]..sp.ends[2]]
+	let lonF = buf[sp.starts[3]..sp.ends[3]]
+	let lonH = buf[sp.starts[4]..sp.ends[4]]
+	var hasPos = false
+	var latMicro: I64 = 0
+	var lonMicro: I64 = 0
+	if latF.Len() > 0 || lonF.Len() > 0 {
+		latMicro = match ParseCoordMicroDeg(latF, latH, false) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		lonMicro = match ParseCoordMicroDeg(lonF, lonH, true) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		hasPos = true
+	}
+	let time = match ParseUtcTime(buf[sp.starts[5]..sp.ends[5]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let statusF = buf[sp.starts[6]..sp.ends[6]]
+	if statusF.Len() != 1 || (statusF[0] != b'A' && statusF[0] != b'V') {
+		return .Err(MakeNmeaError(.InvalidField, "GLL status must be 'A' or 'V'"))
+	}
+	var modeInd: U8 = 0u8
+	if sp.count >= 8 {
+		let mF = buf[sp.starts[7]..sp.ends[7]]
+		if mF.Len() == 1 {
+			modeInd = mF[0]
+		}
+	}
+	.Ok(GllSentence{
+		talker: raw.talker
+		hasPosition: hasPos
+		latMicroDeg: latMicro
+		lonMicroDeg: lonMicro
+		time: time
+		active: statusF[0] == b'A'
+		modeIndicator: modeInd
+	})
+}
+
+/// Validates and parses a `$xxGLL` sentence directly from raw bytes.
+pub fun ParseGll(line: Slice[U8]) -> GllSentence ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseGllRaw(raw)
+}
+
+@Inline
+fun IsValidAisArmorChar(c: U8) -> Bool {
+	(c >= 0x30u8 && c <= 0x57u8) || (c >= 0x60u8 && c <= 0x77u8)
+}
+
+/// Parses a validated `RawSentence` as an AIS `!xxVDM` or `!xxVDO` encapsulation frame.
+pub fun ParseAisVdmHeaderRaw(raw: RawSentence) -> AisVdmHeader ! NmeaError {
+	if !raw.isEncapsulated || (raw.kind != .Vdm && raw.kind != .Vdo) {
+		return .Err(MakeNmeaError(.UnsupportedSentence, "expected encapsulated !xxVDM or !xxVDO sentence"))
+	}
+	let sp = match SplitFields(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if sp.count != 7 {
+		return .Err(MakeNmeaError(.InvalidFormat, "AIS VDM/VDO sentence must have 7 fields"))
+	}
+	let buf = raw.buf.AsSlice()
+	let fragCount = match ParseUintI64(buf[sp.starts[1]..sp.ends[1]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let fragNum = match ParseUintI64(buf[sp.starts[2]..sp.ends[2]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if fragCount < 1 || fragCount > 9 || fragNum < 1 || fragNum > fragCount {
+		return .Err(MakeNmeaError(.OutOfRange, "AIS fragment count/number out of range"))
+	}
+	let seqF = buf[sp.starts[3]..sp.ends[3]]
+	var hasSeq = false
+	var seqId: U8 = 0u8
+	if seqF.Len() > 0 {
+		let s = match ParseUintI64(seqF) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if s > 9 {
+			return .Err(MakeNmeaError(.OutOfRange, "AIS sequential message ID must be 0..9"))
+		}
+		seqId = s as U8
+		hasSeq = true
+	}
+	let chanF = buf[sp.starts[4]..sp.ends[4]]
+	var chan: U8 = 0u8
+	if chanF.Len() == 1 {
+		let ch = chanF[0]
+		if ch != b'A' && ch != b'B' && ch != b'1' && ch != b'2' {
+			return .Err(MakeNmeaError(.InvalidField, "AIS radio channel must be A, B, 1, or 2"))
+		}
+		chan = ch
+	} else if chanF.Len() > 1 {
+		return .Err(MakeNmeaError(.InvalidField, "AIS radio channel must be 0 or 1 byte"))
+	}
+	let payF = buf[sp.starts[5]..sp.ends[5]]
+	if payF.Len() == 0 || payF.Len() > AIS_MAX_PAYLOAD_LEN {
+		return .Err(MakeNmeaError(.InvalidField, "AIS payload empty or exceeds 82 bytes"))
+	}
+	var payload: Array[U8, 82] = Array.Zero()
+	var i: I64 = 0
+	for i < payF.Len() {
+		let c = payF[i]
+		if !IsValidAisArmorChar(c) {
+			return .Err(MakeNmeaError(.InvalidField, "invalid 6-bit armored ASCII byte in AIS payload"))
+		}
+		payload[i] = c
+		i += 1
+	}
+	let fillV = match ParseUintI64(buf[sp.starts[6]..sp.ends[6]]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if fillV > 5 {
+		return .Err(MakeNmeaError(.OutOfRange, "AIS fill bits must be 0..5"))
+	}
+	.Ok(AisVdmHeader{
+		talker: raw.talker
+		isOwnShip: raw.kind == .Vdo
+		fragmentCount: fragCount as U8
+		fragmentNumber: fragNum as U8
+		hasSeqId: hasSeq
+		seqId: seqId
+		channel: chan
+		payloadLen: payF.Len() as U8
+		payload: payload
+		fillBits: fillV as U8
+	})
+}
+
+/// Validates and parses an AIS `!AIVDM` / `!AIVDO` sentence from raw bytes.
+pub fun ParseAisVdmHeader(line: Slice[U8]) -> AisVdmHeader ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, NMEA0183_EXT_MAX_LEN) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseAisVdmHeaderRaw(raw)
+}
+
+/// Validates and dispatches any supported NMEA 0183 sentence into a typed `ParsedSentence`.
+pub fun ParseSentence(line: Slice[U8], maxLen: I64) -> ParsedSentence ! NmeaError {
+	let raw = match ValidateAndParseRawSentence(line, maxLen) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	ParseRawSentence(raw)
+}
+
+/// Dispatches an already-validated `RawSentence` into a typed `ParsedSentence`.
+pub fun ParseRawSentence(raw: RawSentence) -> ParsedSentence ! NmeaError {
+	match raw.kind {
+		.Gga => match ParseGgaRaw(raw) {
+			.Ok(s) => .Ok(.Gga(s))
+			.Err(e) => .Err(e)
+		}
+		.Rmc => match ParseRmcRaw(raw) {
+			.Ok(s) => .Ok(.Rmc(s))
+			.Err(e) => .Err(e)
+		}
+		.Vtg => match ParseVtgRaw(raw) {
+			.Ok(s) => .Ok(.Vtg(s))
+			.Err(e) => .Err(e)
+		}
+		.Gsa => match ParseGsaRaw(raw) {
+			.Ok(s) => .Ok(.Gsa(s))
+			.Err(e) => .Err(e)
+		}
+		.Gsv => match ParseGsvRaw(raw) {
+			.Ok(s) => .Ok(.Gsv(s))
+			.Err(e) => .Err(e)
+		}
+		.Gll => match ParseGllRaw(raw) {
+			.Ok(s) => .Ok(.Gll(s))
+			.Err(e) => .Err(e)
+		}
+		.Vdm => match ParseAisVdmHeaderRaw(raw) {
+			.Ok(s) => .Ok(.AisVdm(s))
+			.Err(e) => .Err(e)
+		}
+		.Vdo => match ParseAisVdmHeaderRaw(raw) {
+			.Ok(s) => .Ok(.AisVdm(s))
+			.Err(e) => .Err(e)
+		}
+		.Unknown => .Err(MakeNmeaError(.UnsupportedSentence, "unsupported NMEA 0183 sentence type"))
+	}
+}

@@ -1,0 +1,435 @@
+//! Comprehensive NMEA 2000 & malformed-input fuzz verification suite for `nmea`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import can
+import std.testing
+
+fun NextRng(var state: U64) -> U64 {
+	var x = state
+	x = x ^ (x << 13u64)
+	x = x ^ (x >> 7u64)
+	x = x ^ (x << 17u64)
+	state = x
+	x
+}
+
+@Test
+fun TestNmea2000CanIdAndSingleFramePgns(t: ^testing.Test) {
+	// PDU2 PGN 129025: priority 2, DP=1, PF=0xF8, PS=0x01, SA=0x1C -> 0x09F8011C
+	let id1 = match BuildN2kId(2u8, PGN_POSITION_RAPID, 0x1Cu8, 0xFFu8) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("BuildN2kId 129025 failed")
+			return
+		}
+	}
+	t.Assert(id1 == 0x09F8011Cu32, "129025 CAN ID exact")
+	let parsed1 = match ParseN2kId(id1) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("ParseN2kId failed")
+			return
+		}
+	}
+	t.Assert(
+		parsed1.priority == 2u8 && parsed1.dataPage == 1u8 && parsed1.pduFormat == 0xF8u8 &&
+			parsed1.pduSpecific == 0x01u8 && parsed1.srcAddr == 0x1Cu8 &&
+			parsed1.dstAddr == 0xFFu8 && parsed1.pgn == PGN_POSITION_RAPID,
+		"PDU2 fields",
+	)
+
+	// PDU1 PGN 59904 (ISO Request, PF=0xEA < 240, dstAddr=0x25, srcAddr=0x10)
+	let idPdu1 = match BuildN2kId(6u8, 59904u32, 0x10u8, 0x25u8) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("BuildN2kId PDU1 failed")
+			return
+		}
+	}
+	let parsedPdu1 = match ParseN2kId(idPdu1) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("ParseN2kId PDU1 failed")
+			return
+		}
+	}
+	t.Assert(
+		parsedPdu1.pgn == 59904u32 && parsedPdu1.dstAddr == 0x25u8 && parsedPdu1.srcAddr == 0x10u8,
+		"PDU1 dst/src/pgn",
+	)
+
+	// Reject 11-bit standard CAN frame
+	let stdFrame = can.CanFrame{
+		id: 0x123u32
+		extended: false
+		fd: false
+		len: 8u8
+		data: Array.Zero()
+	}
+	match DecodeN2kSingleFrame(stdFrame) {
+		.Err(e) => t.Assert(e.kind == .InvalidCanFrame, "11-bit frame rejected")
+		.Ok(_) => t.Fail("should reject 11-bit CAN frame")
+	}
+
+	// PGN 129025 round-trip
+	let posMsg = Pgn129025PositionRapid{ latE7: 481173000i32; lonE7: -1231853330i32 }
+	let posFrame = match EncodePgn129025Frame(2u8, 0x1Cu8, posMsg) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Fail("encode 129025 failed")
+			return
+		}
+	}
+	match DecodeN2kSingleFrame(posFrame) {
+		.Ok(.PositionRapid(d)) => t.Assert(d.latE7 == posMsg.latE7 && d.lonE7 == posMsg.lonE7, "129025 round-trip")
+		_ => t.Fail("decode 129025 failed")
+	}
+
+	// PGN 129026 round-trip
+	let cogMsg = Pgn129026CogSog{
+		sid: 7u8
+		cogRef: 0u8
+		cog1e4Rad: 15708u16
+		sogCmPerSec: 514u16
+	}
+	let cogFrame = match EncodePgn129026Frame(2u8, 0x1Cu8, cogMsg) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Fail("encode 129026 failed")
+			return
+		}
+	}
+	match DecodeN2kSingleFrame(cogFrame) {
+		.Ok(.CogSog(d)) => t.Assert(
+			d.sid == 7u8 && d.cogRef == 0u8 && d.cog1e4Rad == 15708u16 && d.sogCmPerSec == 514u16,
+			"129026 round-trip",
+		)
+		_ => t.Fail("decode 129026 failed")
+	}
+
+	// PGN 127250 round-trip (signed deviation/variation)
+	let hdgMsg = Pgn127250VesselHeading{
+		sid: 3u8
+		heading1e4Rad: 31416u16
+		deviation1e4Rad: -250i16
+		variation1e4Rad: 1120i16
+		reference: 1u8
+	}
+	let hdgFrame = match EncodePgn127250Frame(2u8, 0x20u8, hdgMsg) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Fail("encode 127250 failed")
+			return
+		}
+	}
+	match DecodeN2kSingleFrame(hdgFrame) {
+		.Ok(.VesselHeading(d)) => t.Assert(
+			d.heading1e4Rad == 31416u16 && d.deviation1e4Rad == -250i16 &&
+				d.variation1e4Rad == 1120i16 && d.reference == 1u8,
+			"127250 round-trip",
+		)
+		_ => t.Fail("decode 127250 failed")
+	}
+
+	// PGN 130306 round-trip
+	let windMsg = Pgn130306WindData{
+		sid: 9u8
+		windSpeedCmPerSec: 1250u16
+		windAngle1e4Rad: 47123u16
+		reference: 2u8
+	}
+	let windFrame = match EncodePgn130306Frame(2u8, 0x22u8, windMsg) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Fail("encode 130306 failed")
+			return
+		}
+	}
+	match DecodeN2kSingleFrame(windFrame) {
+		.Ok(.WindData(d)) => t.Assert(
+			d.sid == 9u8 && d.windSpeedCmPerSec == 1250u16 && d.windAngle1e4Rad == 47123u16 && d.reference == 2u8,
+			"130306 round-trip",
+		)
+		_ => t.Fail("decode 130306 failed")
+	}
+}
+
+@Test
+fun TestNmea2000FastPacketPgn129029And223Bytes(t: ^testing.Test) {
+	// 1. PGN 129029 GNSS Position Data (43 bytes -> 7 CAN frames)
+	let gnss = Pgn129029GnssPosition{
+		sid: 42u8
+		daysSince1970: 19800u16
+		secondsSinceMidnight1e4: 453190000u32
+		latE16: 481173000000000000
+		lonE16: -1231853330000000000
+		altitude1e6M: 545400000
+		gnssType: 3u8
+		method: 1u8
+		integrity: 2u8
+		numSats: 14u8
+		hdop1e2: 85i16
+		pdop1e2: 142i16
+		geoidSepCm: 4690i32
+		refStationCount: 0u8
+	}
+	var payloadBuf: Array[U8, 223] = Array.Zero()
+	let pLen = EncodePgn129029Payload(gnss, var payloadBuf)
+	t.Assert(pLen == 43, "PGN 129029 payload is 43B")
+
+	var seg = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x15u8, 0xFFu8, 5u8, payloadBuf.AsSlice()[0..pLen]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("FastPacketSegmenter.New failed")
+			return
+		}
+	}
+	var reasm = FastPacketReassembler.Default()
+	var frameCount: I64 = 0
+	var gotMsg = false
+	for true {
+		match seg.NextFrame() {
+			.Some(frame) => {
+				frameCount += 1
+				match reasm.PushFrame(frame, (frameCount * 10) as U64) {
+					.Ok(.Some(msg)) => {
+						gotMsg = true
+						t.Assert(
+							msg.len == 43 && msg.id.pgn == PGN_GNSS_POSITION && msg.id.srcAddr == 0x15u8,
+							"reassembled 129029 meta",
+						)
+						match DecodeN2kFastPacket(msg) {
+							.Ok(.GnssPosition(d)) => {
+								t.Assert(d.sid == 42u8 && d.daysSince1970 == 19800u16, "129029 sid/days")
+								t.Assert(d.latE16 == gnss.latE16 && d.lonE16 == gnss.lonE16, "129029 lat/lon")
+								t.Assert(d.altitude1e6M == gnss.altitude1e6M && d.numSats == 14u8, "129029 alt/sats")
+								t.Assert(
+									d.hdop1e2 == 85i16 && d.pdop1e2 == 142i16 && d.geoidSepCm == 4690i32,
+									"129029 dop/geoid",
+								)
+							}
+							_ => t.Fail("DecodeN2kFastPacket 129029 failed")
+						}
+					}
+					.Ok(.None) => {}
+					.Err(e) => t.Fail("PushFrame 129029 failed: " + e.message)
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(frameCount == 7 && gotMsg, "43B takes 7 frames and completes")
+
+	// 2. Maximum 223-byte Fast-Packet across all 32 frames
+	var maxPay: Array[U8, 223] = Array.Zero()
+	var i: I64 = 0
+	for i < 223 {
+		maxPay[i] = (i * 37 + 11 & 0xFF) as U8
+		i += 1
+	}
+	var segMax = match FastPacketSegmenter.New(6u8, 126996u32, 0x33u8, 0xFFu8, 7u8, maxPay.AsSlice()[0..223]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("FastPacketSegmenter 223B failed")
+			return
+		}
+	}
+	var maxFrames: I64 = 0
+	var maxDone = false
+	for true {
+		match segMax.NextFrame() {
+			.Some(frame) => {
+				maxFrames += 1
+				match reasm.PushFrame(frame, (1000 + maxFrames * 5) as U64) {
+					.Ok(.Some(msg)) => {
+						maxDone = true
+						t.Assert(msg.len == 223, "223B reassembled len")
+						var k: I64 = 0
+						for k < 223 {
+							t.Assert(msg.data[k] == maxPay[k], "223B byte match")
+							k += 1
+						}
+					}
+					.Ok(.None) => {}
+					.Err(e) => t.Fail("PushFrame 223B failed: " + e.message)
+				}
+			}
+			.None => break
+		}
+	}
+	t.Assert(maxFrames == 32 && maxDone, "223B takes exactly 32 frames")
+}
+
+@Test
+fun TestNmea2000FastPacketFaultGuardsAndInterleaving(t: ^testing.Test) {
+	var payA: Array[U8, 223] = Array.Zero()
+	var payB: Array[U8, 223] = Array.Zero()
+	var i: I64 = 0
+	for i < 20 {
+		payA[i] = (0xA0 + i) as U8
+		payB[i] = (0xB0 + i) as U8
+		i += 1
+	}
+	// Interleaved dual-channel reassembly
+	var segA = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x01u8, 0xFFu8, 1u8, payA.AsSlice()[0..20]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("segA failed")
+			return
+		}
+	}
+	var segB = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x02u8, 0xFFu8, 2u8, payB.AsSlice()[0..20]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("segB failed")
+			return
+		}
+	}
+	var reasm = FastPacketReassembler.New(500u64)
+	var doneA = false
+	var doneB = false
+	for !doneA || !doneB {
+		match segA.NextFrame() {
+			.Some(f) => match reasm.PushFrame(f, 100u64) {
+				.Ok(.Some(m)) => {
+					t.Assert(m.len == 20 && m.data[0] == 0xA0u8 && m.data[19] == 0xB3u8, "channel A intact")
+					doneA = true
+				}
+				.Ok(.None) => {}
+				.Err(e) => t.Fail("channel A err: " + e.message)
+			}
+			.None => {}
+		}
+		match segB.NextFrame() {
+			.Some(f) => match reasm.PushFrame(f, 105u64) {
+				.Ok(.Some(m)) => {
+					t.Assert(m.len == 20 && m.data[0] == 0xB0u8 && m.data[19] == 0xC3u8, "channel B intact")
+					doneB = true
+				}
+				.Ok(.None) => {}
+				.Err(e) => t.Fail("channel B err: " + e.message)
+			}
+			.None => {}
+		}
+	}
+
+	// Sequence mismatch guard
+	var segSeq = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x09u8, 0xFFu8, 3u8, payA.AsSlice()[0..20]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("segSeq failed")
+			return
+		}
+	}
+	let f0 = match segSeq.NextFrame() {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing f0")
+			return
+		}
+	}
+	var f1 = match segSeq.NextFrame() {
+		.Some(f) => f
+		.None => {
+			t.Fail("missing f1")
+			return
+		}
+	}
+	_ = reasm.PushFrame(f0, 200u64)
+	// Corrupt sequence counter from 3 to 4
+	f1.data[0] = (4u8 << 5u8) | 1u8
+	match reasm.PushFrame(f1, 210u64) {
+		.Err(e) => t.Assert(e.kind == .SequenceMismatch, "sequence mismatch caught")
+		_ => t.Fail("expected SequenceMismatch")
+	}
+
+	// Missing frame guard (frame 0 -> frame 2, skipping frame 1)
+	var segSkip = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x0Au8, 0xFFu8, 1u8, payA.AsSlice()[0..20]) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("segSkip failed")
+			return
+		}
+	}
+	let s0 = match segSkip.NextFrame() {
+		.Some(f) => f
+		.None => return
+	}
+	_ = segSkip.NextFrame()
+	let s2 = match segSkip.NextFrame() {
+		.Some(f) => f
+		.None => return
+	}
+	_ = reasm.PushFrame(s0, 300u64)
+	match reasm.PushFrame(s2, 310u64) {
+		.Err(e) => t.Assert(e.kind == .MissingFrame, "missing frame caught")
+		_ => t.Fail("expected MissingFrame")
+	}
+
+	// Timeout guard
+	var segTo = match FastPacketSegmenter.New(3u8, PGN_GNSS_POSITION, 0x0Bu8, 0xFFu8, 2u8, payA.AsSlice()[0..20]) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let t0 = match segTo.NextFrame() {
+		.Some(f) => f
+		.None => return
+	}
+	let t1 = match segTo.NextFrame() {
+		.Some(f) => f
+		.None => return
+	}
+	_ = reasm.PushFrame(t0, 1000u64)
+	match reasm.PushFrame(t1, 1600u64) {
+		.Err(e) => t.Assert(e.kind == .ReassemblyTimeout, "timeout caught")
+		_ => t.Fail("expected ReassemblyTimeout")
+	}
+
+	// Overflow guard (totalLen = 224)
+	var badF0 = t0
+	badF0.data[1] = 224u8
+	match reasm.PushFrame(badF0, 2000u64) {
+		.Err(e) => t.Assert(e.kind == .ReassemblyOverflow, "overflow >223 caught")
+		_ => t.Fail("expected ReassemblyOverflow")
+	}
+}
+
+@Test
+fun TestNmeaMalformedFuzzNoPanic(t: ^testing.Test) {
+	var rng = 0xDEADBEEF12345678u64
+	var parser = Nmea0183Parser.Extended()
+	var reasm = FastPacketReassembler.Default()
+	var iter: I64 = 0
+	for iter < 500 {
+		let r = NextRng(var rng)
+		let len = ((r & 0x7Fu64) + 1u64) as I64
+		var buf: Array[U8, 128] = Array.Zero()
+		var i: I64 = 0
+		for i < len {
+			let b = (NextRng(var rng) & 0xFFu64) as U8
+			buf[i] = b
+			_ = parser.FeedByte(b)
+			i += 1
+		}
+		_ = ParseSentence(buf.AsSlice()[0..len], NMEA0183_EXT_MAX_LEN)
+
+		var fData: Array[U8, 64] = Array.Zero()
+		var k: I64 = 0
+		for k < 8 {
+			fData[k] = (NextRng(var rng) & 0xFFu64) as U8
+			k += 1
+		}
+		let frame = can.CanFrame{
+			id: (NextRng(var rng) & 0x1FFFFFFFu64) as U32
+			extended: (NextRng(var rng) & 1u64) == 1u64
+			fd: false
+			len: (NextRng(var rng) % 9u64) as U8
+			data: fData
+		}
+		_ = DecodeN2kSingleFrame(frame)
+		_ = reasm.PushFrame(frame, (iter * 10) as U64)
+		iter += 1
+	}
+	t.Assert(true, "500 fuzz iterations completed without panic")
+}
